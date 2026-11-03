@@ -1,0 +1,18 @@
+# 构建产物
+bin/
+obj/
+dist/
+
+# 构建日志
+build-log.txt
+
+# IDE
+.idea/
+*.suo
+*.user
+.vs/
+.vscode/
+
+# 系统
+.DS_Store
+Thumbs.db
