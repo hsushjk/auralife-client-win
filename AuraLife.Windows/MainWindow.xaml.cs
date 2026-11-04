@@ -61,6 +61,11 @@ public partial class MainWindow : Window
     // 当前独立分节窗口，azone 事件重载空间列表用
     private SettingsWindow? _sectionWindow;
     private bool _closed;
+    // 服务端给的 AI 名字（改名会跟随），默认 AuraLife 只是没拿到时的占位
+    private string _botName = "AuraLife";
+    private bool _stateLoading;
+    // 定期拉 /api/state：启动时服务端可能还没起，或之后被改名
+    private readonly DispatcherTimer _stateTimer = new() { Interval = TimeSpan.FromSeconds(30) };
 
     private static string BaseDir => Path.GetDirectoryName(Environment.ProcessPath)!;
     private static string StorePath => Path.Combine(BaseDir, "client.json");
@@ -82,6 +87,7 @@ public partial class MainWindow : Window
             _avatarTapTimer.Stop();
             _avatarTaps = 0;
         };
+        _stateTimer.Tick += (_, _) => _ = LoadStateAsync();
         Theme.Changed += OnThemeChanged;
         LoadSaved();
         InitTray();
@@ -92,6 +98,7 @@ public partial class MainWindow : Window
             _voiceTimer.Stop();
             _draftTimer.Stop();
             _toastTimer.Stop();
+            _stateTimer.Stop();
             try { _streamCts?.Cancel(); } catch { }
             _tray?.Dispose();
             _tray = null;
@@ -230,6 +237,9 @@ public partial class MainWindow : Window
     {
         var api = _api;
         if (api is null) return;
+        // 名字/权限和聊天记录分开拉：任何一边失败都不该拖住另一边
+        _ = LoadStateAsync();
+        if (!_stateTimer.IsEnabled) _stateTimer.Start();
         try
         {
             var page = await api.MessagesPage("last");
@@ -245,9 +255,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             StateText.Text = "聊天记录拉不下来：" + ex.Message;
-            return;
         }
-        _ = LoadStateAsync();
         _ = LoadAvatarAsync();
         _ = LoadWallpaperAsync();
         RestoreDraft();
@@ -257,12 +265,19 @@ public partial class MainWindow : Window
     private async Task LoadStateAsync()
     {
         var api = _api;
-        if (api is null) return;
+        if (api is null || _stateLoading) return;
+        _stateLoading = true;
         try
         {
             var s = await api.State();
-            if (s["botName"] is JsonValue nv && nv.TryGetValue<string>(out var name) && !string.IsNullOrWhiteSpace(name))
-                TitleText.Text = name;
+            // 老服务端可能只在 api/config 里给名字
+            var name = BotNameOf(s);
+            if (name.Length == 0)
+            {
+                try { name = BotNameOf(await api.Get("api/config")); }
+                catch { }
+            }
+            if (name.Length > 0) ApplyBotName(name);
 
             // 老服务端无 me.role，退回 api/config 的 owner
             var role = "";
@@ -280,6 +295,25 @@ public partial class MainWindow : Window
             SetOwnerNav(owner);
         }
         catch { }
+        finally { _stateLoading = false; }
+    }
+
+    private static string BotNameOf(JsonObject o) =>
+        o["botName"] is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : "";
+
+    private void ApplyBotName(string name)
+    {
+        name = (name ?? "").Trim();
+        if (name.Length == 0 || name == _botName) return;
+        _botName = name;
+        TitleText.Text = name;
+        try
+        {
+            var items = _tray?.ContextMenuStrip?.Items;
+            if (items is { Count: > 0 }) items[0].Text = "显示 " + name;
+        }
+        catch { }
+        UpdateUnread();
     }
 
     private async Task LoadAvatarAsync()
@@ -334,6 +368,8 @@ public partial class MainWindow : Window
                         onOpen: () => Dispatcher.Invoke(() =>
                         {
                             StateText.Text = "已连接";
+                            // 每次连上/重连都补拉一次名字：启动时服务端可能还没起来
+                            _ = LoadStateAsync();
                             _ = ResyncAsync();
                         }),
                         ct: ct,
@@ -639,12 +675,12 @@ public partial class MainWindow : Window
 
     private void UpdateUnread()
     {
-        Title = _unread > 0 ? $"AuraLife ({_unread})" : "AuraLife";
+        Title = _unread > 0 ? $"{_botName} ({_unread})" : _botName;
         JumpBtn.Visibility = _unread > 0 && !_stickToBottom ? Visibility.Visible : Visibility.Collapsed;
         if (_tray is null) return;
         try
         {
-            var t = _unread > 0 ? $"AuraLife ({_unread})" : "AuraLife";
+            var t = _unread > 0 ? $"{_botName} ({_unread})" : _botName;
             _tray.Text = t.Length > 63 ? t[..63] : t;
         }
         catch { }
@@ -1681,7 +1717,7 @@ public partial class MainWindow : Window
         if (_closed) return;
         e.Cancel = true;
         Hide();
-        try { _tray?.ShowBalloonTip(2000, "AuraLife", "窗口收进托盘了，右键托盘图标可以退出。", WinForms.ToolTipIcon.Info); } catch { }
+        try { _tray?.ShowBalloonTip(2000, _botName, "窗口收进托盘了，右键托盘图标可以退出。", WinForms.ToolTipIcon.Info); } catch { }
     }
 
     private void Notify(Msg m)
@@ -1702,7 +1738,7 @@ public partial class MainWindow : Window
         try
         {
             _tray ??= CreateTray();
-            _tray?.ShowBalloonTip(4000, _unread > 0 ? $"AuraLife ({_unread})" : "AuraLife", body, WinForms.ToolTipIcon.None);
+            _tray?.ShowBalloonTip(4000, _unread > 0 ? $"{_botName} ({_unread})" : _botName, body, WinForms.ToolTipIcon.None);
         }
         catch { }
     }
@@ -1803,6 +1839,7 @@ public partial class MainWindow : Window
 
     private void applyAfterSettings()
     {
+        _ = LoadStateAsync();
         _ = LoadAvatarAsync();
         _ = LoadWallpaperAsync();
         ApplyBackdrop();
@@ -1825,6 +1862,9 @@ public partial class MainWindow : Window
         _unread = 0;
         _wallpaper = null;
         _search = "";
+        _stateLoading = false;
+        _stateTimer.Stop();
+        _botName = "AuraLife";
         SearchBar.Visibility = Visibility.Collapsed;
         AvatarImage.Source = null;
         AvatarBox.Visibility = Visibility.Collapsed;
@@ -1837,7 +1877,7 @@ public partial class MainWindow : Window
         PassBox.Clear();
         ConnectMsg.Text = "";
         StateText.Text = "连接中…";
-        TitleText.Text = "AuraLife";
+        TitleText.Text = _botName;
         try { if (File.Exists(DraftPath)) File.Delete(DraftPath); } catch { }
     }
 }
