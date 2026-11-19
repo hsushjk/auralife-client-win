@@ -43,7 +43,7 @@ public partial class SettingsWindow
         var r = await _api.Get("api/diary");
         if (!Ok(r))
         {
-            Bad(Reason(r, "读不到动态"));
+            Bad(Reason(r, "读不到记录"));
             return;
         }
         var entries = Arr(r["entries"]) ?? new JsonArray();
@@ -55,7 +55,7 @@ public partial class SettingsWindow
 
         if (entries.Count == 0)
         {
-            AddCard("空间", Text("还没有动态。", dim: true));
+            AddCard("空间", Text("还没有记录。", dim: true));
             return;
         }
 
@@ -73,7 +73,7 @@ public partial class SettingsWindow
             };
             var send = new Button
             {
-                Content = "评论",
+                Content = "留言",
                 MinWidth = 64,
                 Height = 30,
                 Margin = new Thickness(0, 6, 0, 0),
@@ -108,7 +108,7 @@ public partial class SettingsWindow
             card.Children.Add(Text(S(entry["text"]), size: 13.5));
 
             var comments = Arr(entry["comments"]) ?? new JsonArray();
-            if (comments.Count == 0) card.Children.Add(Text("还没有评论", dim: true, size: 11));
+            if (comments.Count == 0) card.Children.Add(Text("还没有留言", dim: true, size: 11));
             foreach (var c in comments)
             {
                 if (Obj(c) is not { } cm) continue;
@@ -133,8 +133,8 @@ public partial class SettingsWindow
                 });
                 if (Ok(pr))
                 {
-                    // 发完重载本页看新评论
-                    Say("");
+                    // 发完重载本页看新留言
+                    Say("留言好了");
                     await BuildSpaceAsync();
                 }
                 else Bad(Reason(pr, "没发出去"));
@@ -167,7 +167,7 @@ public partial class SettingsWindow
         };
         var replySend = new Button
         {
-            Content = "发送",
+            Content = "留言",
             MinWidth = 64,
             Height = 30,
             Margin = new Thickness(0, 4, 0, 0),
@@ -189,7 +189,7 @@ public partial class SettingsWindow
             });
             if (Ok(pr))
             {
-                Say("");
+                Say("留言好了");
                 await BuildSpaceAsync();
             }
             else Bad(Reason(pr, "没发出去"));
@@ -435,7 +435,7 @@ public partial class SettingsWindow
                 if (label.Length == 0) continue;
                 var src = S(o["src"]) switch
                 {
-                    "told" => "Ta说过",
+                    "told" => "你说过",
                     "inferred" => "我推测",
                     "self_did" => "我自己做的",
                     "manual" => "手动",
@@ -610,10 +610,11 @@ public partial class SettingsWindow
             if (text.Length == 0) continue;
             var src = S(f["src"]) switch
             {
-                "told" => "Ta 听说的",
-                "inferred" => "Ta 推的",
-                "self_did" => "Ta 自己做的",
-                "imagined" => "Ta 想的",
+                "told" => "你说过",
+                "inferred" => "我推测",
+                "self_did" => "我自己做的",
+                "manual" => "手动",
+                "imagined" => "想象的",
                 _ => S(f["src"]),
             };
             var dead = L(f["invalidAt"], 0) > 0;
@@ -621,7 +622,7 @@ public partial class SettingsWindow
             var t0 = L(f["t0"], 0) > 0
                 ? DateTimeOffset.FromUnixTimeMilliseconds(L(f["t0"], 0)).ToLocalTime().ToString("yyyy-MM-dd")
                 : "";
-            var badge = (dead ? "已失效 " : "") + (hard ? "硬档 " : "") + $"置信{D(f["conf"], 0):0.0} 命中{L(f["hits"], 0)}";
+            var badge = (dead ? "已失效 " : "") + (hard ? "硬档 " : "") + $"信度{D(f["conf"], 0):0.0} 命中{L(f["hits"], 0)}";
             Body.Children.Add(Card(
                 Text(text, size: 13),
                 Text($"{src} · {t0} · {badge}", dim: true, size: 11)));
@@ -633,7 +634,7 @@ public partial class SettingsWindow
         var eps = Arr(r["episodes"]) ?? new JsonArray();
         if (eps.Count == 0)
         {
-            Body.Children.Add(Text("还没有事件——每天会从聊天里整理出「Ta 经历了什么」。", dim: true, size: 12));
+            Body.Children.Add(Text("还没有事件，聊完会把一段对话自动合成一个事件。", dim: true, size: 12));
             return;
         }
         foreach (var it in eps)
@@ -654,7 +655,7 @@ public partial class SettingsWindow
         var edges = Arr(r["edges"]) ?? new JsonArray();
         if (edges.Count == 0)
         {
-            Body.Children.Add(Text("还没有联想——每天重放回忆时会把相关的事连成线。", dim: true, size: 12));
+            Body.Children.Add(Text("还没有联想，凌晨重放时会自动建立。", dim: true, size: 12));
             return;
         }
         // a/b 是 fact/episode 的 id，映射到各自文本
@@ -673,7 +674,7 @@ public partial class SettingsWindow
         {
             var e = Obj(it) ?? new JsonObject();
             var kind = S(e["kind"]);
-            var kindZh = kind == "evidence" ? "凭据" : kind == "assoc" ? "关联" : kind;
+            var kindZh = kind == "evidence" ? "证据" : kind == "assoc" ? "相关" : kind;
             var why = S(e["why"]);
             var at = L(e["at"], 0);
             var meta = (kindZh.Length > 0 ? kindZh + " · " : "")
@@ -691,6 +692,7 @@ public partial class SettingsWindow
         ResetBody();
         HeadRight.Children.Clear();
         var bar = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var refresh = IconBtn("\uE72C", "刷新", action: () => BuildLogsPageAsync());
         var clear = IconBtn("\uE74D", "清空日志", danger: true, action: async () =>
         {
             var r = await _api.Post("api/logs/clear", new JsonObject());
@@ -698,18 +700,24 @@ public partial class SettingsWindow
             else Bad(Reason(r, "没清掉"));
             await BuildLogsPageAsync();
         });
+        bar.Children.Add(refresh);
         bar.Children.Add(clear);
         HeadRight.Children.Add(bar);
 
         var r = await _api.Get("api/logs");
         if (!Ok(r))
         {
-            AddCard(null, Text(Reason(r, "读不到日志（要先以主人身份登录）"), dim: true));
+            AddCard(null, Text("读不到日志：" + Reason(r, "未知原因"), dim: true));
             return;
         }
         var logs = Arr(r["logs"]) ?? new JsonArray();
+        var stats = Obj(r["stats"]);
+        var count = L(stats?["count"], logs.Count);
+        var bytes = L(stats?["bytes"], 0);
+        var maxMB = L(r["maxMB"], 2);
+        var summary = $"v{S(r["version"], _serverVersion)} · {count} 条 · 约 {bytes / 1048576.0:0.0} MB / 上限 {maxMB} MB";
         var sb = new StringBuilder();
-        if (logs.Count == 0) sb.Append("还没有日志");
+        if (logs.Count == 0) sb.Append("还没有日志。");
         for (var i = logs.Count - 1; i >= 0; i--)
         {
             if (Obj(logs[i]) is not { } e) continue;
@@ -735,101 +743,6 @@ public partial class SettingsWindow
             BorderBrush = Theme.Brush("Line"),
             Padding = new Thickness(10),
         };
-        AddCard(null, view);
-    }
-
-    // 调试面板：模块 + 动作 + 参数 JSON → POST /api/debug
-    private Task BuildDebugAsync()
-    {
-        ResetBody();
-        HeadRight.Children.Clear();
-
-        // consolidate/replay 会烧 token，标出来
-        static string ActLabel(string a) => a is "consolidate" or "replay" ? a + "（会烧 token）" : a;
-
-        var mods = new (string Mod, string[] Acts)[]
-        {
-            ("memory", new[] { "list", "consolidate", "replay", "seed", "forget", "clear" }),
-            ("chemistry", new[] { "set", "reset", "event" }),
-            ("energy", new[] { "set", "reset", "spend" }),
-            ("wishes", new[] { "list", "add", "resolve", "clear" }),
-            ("self", new[] { "list", "set", "remove", "reset" }),
-            ("identity", new[] { "set", "reset" }),
-            ("alarm", new[] { "list", "set", "cancel", "clear" }),
-            ("chat", new[] { "inject", "prune" }),
-        };
-        var modNames = mods.Select(m => m.Mod).ToArray();
-        var modSel = Sel(modNames, modNames, "memory");
-        var actSel = Sel(mods[0].Acts.Select(ActLabel).ToArray(), mods[0].Acts, "list");
-        modSel.SelectionChanged += (_, _) =>
-        {
-            var m = SelValue(modSel);
-            var acts = mods.FirstOrDefault(x => x.Mod == m).Acts ?? mods[0].Acts;
-            actSel.Items.Clear();
-            foreach (var a in acts) actSel.Items.Add(new ComboBoxItem { Content = ActLabel(a), Tag = a });
-            if (actSel.Items.Count > 0) actSel.SelectedIndex = 0;
-        };
-        var argsBox = Input("{}", 480, multi: true, height: 60);
-        var resultBox = new TextBox
-        {
-            IsReadOnly = true,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            FontFamily = new FontFamily("Consolas"),
-            FontSize = 11.5,
-            Height = 220,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Background = Theme.Brush("Bg"),
-        };
-
-        AddCard("调试台",
-            Text("这里能改记忆/生命状态，别在正式陪伴数据上乱玩。", dim: true, size: 11),
-            Field("模块", modSel),
-            Field("动作", actSel),
-            Field("参数（JSON，会合到 module / action 上）", argsBox),
-            Btn("执行", async () =>
-            {
-                var body = new JsonObject
-                {
-                    ["module"] = SelValue(modSel),
-                    ["action"] = SelValue(actSel),
-                };
-                var args = argsBox.Text.Trim();
-                if (args.Length > 0)
-                {
-                    try
-                    {
-                        if (JsonNode.Parse(args) is JsonObject o)
-                            foreach (var kv in o) body[kv.Key] = kv.Value?.DeepClone();
-                        else
-                        {
-                            Bad("参数得是一个 JSON 对象，像 {\"text\": \"...\"}");
-                            return;
-                        }
-                    }
-                    catch
-                    {
-                        Bad("参数不是合法 JSON");
-                        return;
-                    }
-                }
-                var action = SelValue(actSel);
-                // 会调模型的走慢请求
-                var resp = action is "consolidate" or "replay"
-                    ? await _api.PostSlow("api/debug", body)
-                    : await _api.Post("api/debug", body);
-                resultBox.Text = Js(resp, 4000);
-                if (Ok(resp)) Say("执行好了");
-                else Bad(Reason(resp, "没执行成"));
-            }, "primary"),
-            Field("结果", resultBox));
-
-        AddCard("试一下（会调模型）",
-            Wrap(
-                Btn("让Ta现在来找你", () => RunTestAsync("drive", "让Ta现在来找你")),
-                Btn("让Ta写一篇日记", () => RunTestAsync("diary", "让Ta写一篇日记")),
-                Btn("让Ta回访评论", () => RunTestAsync("social", "让Ta回访评论"))));
-        return Task.CompletedTask;
+        AddCard(null, Text(summary, dim: true, size: 11), view);
     }
 }

@@ -195,7 +195,7 @@ public partial class SettingsWindow
                 var host = S(asr["host"]);
                 var providers = Arr(asr["providers"]);
                 if (host.Length == 0)
-                    status.Text = "宿主没有提供语音识别（网页版没有；桌面版要启用语音输入）。";
+                    status.Text = "这个服务端没有提供语音识别。";
                 else if (providers is not null && providers.Count > 0)
                     status.Text = "可用：" + string.Join("、", providers.Select(p => S(p)));
                 else
@@ -410,13 +410,10 @@ public partial class SettingsWindow
         ResetBody();
         var user = Input("", 220);
         var nick = Input("", 220);
-        var level = Sel(new[] { "只聊天、发日记（social）", "完全权限（full）" },
-            new[] { "social", "full" }, "social");
 
         AddCard("创建客人",
-            Text("给朋友开个号；密码只显示这一次。", dim: true),
+            Text("给朋友开个号；密码只显示这一次。客人只能聊天和空间。", dim: true),
             Row(Cell("用户名", user), Cell("昵称", nick)),
-            Field("权限", level),
             Btn("创建", async () =>
             {
                 var u = user.Text.Trim();
@@ -425,7 +422,6 @@ public partial class SettingsWindow
                 {
                     ["username"] = u,
                     ["displayName"] = nick.Text.Trim().Length > 0 ? nick.Text.Trim() : u,
-                    ["level"] = SelValue(level),
                 });
                 if (!Ok(r)) { Bad(Reason(r, "没建成")); return; }
                 var pw = S(r["password"]);
@@ -437,7 +433,7 @@ public partial class SettingsWindow
                 await BuildGuestAsync();
             }, "primary"));
 
-        var listCard = new List<(string Subject, string Name, string Level)>();
+        var listCard = new List<(string Subject, string Name)>();
         try
         {
             var r = await _api.Get("api/guests");
@@ -445,7 +441,7 @@ public partial class SettingsWindow
             {
                 var o = Obj(it);
                 if (o is null) continue;
-                listCard.Add((S(o["subject"], S(o["username"])), S(o["name"], S(o["displayName"])), S(o["level"], "social")));
+                listCard.Add((S(o["subject"], S(o["username"])), S(o["name"], S(o["displayName"]))));
             }
         }
         catch { }
@@ -455,15 +451,7 @@ public partial class SettingsWindow
         foreach (var g in listCard)
         {
             var nameText = Text(g.Name.Length > 0 ? g.Name : g.Subject, size: 13);
-            var subText = Text("@" + g.Subject + " · " + g.Level, dim: true, size: 11);
-            var lvl = Sel(new[] { "social", "full" }, new[] { "social", "full" }, g.Level);
-            var change = Btn("改权限", async () =>
-            {
-                var r = await _api.Patch("api/guests/" + Uri.EscapeDataString(g.Subject),
-                    new JsonObject { ["level"] = SelValue(lvl) });
-                if (Ok(r)) Say("改好了");
-                else Bad(Reason(r, "没改成"));
-            });
+            var subText = Text("@" + g.Subject + " · 只聊天和空间", dim: true, size: 11);
             var reset = Btn("重置密码", async () =>
             {
                 _guestPwSubject = _guestPwSubject == g.Subject ? "" : g.Subject;
@@ -471,8 +459,9 @@ public partial class SettingsWindow
             });
             var del = IconBtn("\uE74D", "删除", danger: true, action: async () =>
             {
-                if (MessageBox.Show(this, $"删掉客人「{g.Subject}」？", "删除客人",
-                        MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
+                if (MessageBox.Show(this,
+                        $"删掉客人「{(g.Name.Length > 0 ? g.Name : g.Subject)}」？\n\n这个客人的聊天记录、记忆、日记会一起清掉，删了就找不回来。",
+                        "删除客人", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
                 var r = await _api.Delete("api/guests/" + Uri.EscapeDataString(g.Subject));
                 if (Ok(r)) { Say("删掉了"); await BuildGuestAsync(); }
                 else Bad(Reason(r, "没删掉"));
@@ -481,7 +470,7 @@ public partial class SettingsWindow
             var rowKids = new List<UIElement>
             {
                 new StackPanel { Children = { nameText, subText }, MinWidth = 150 },
-                lvl, change, reset, del,
+                reset, del,
             };
             var row = new StackPanel
             {

@@ -12,14 +12,46 @@ public sealed record Msg(
     string Id, string Who, string Text, string Kind, long T,
     string Sticker, string Name, string Caption, string Voice, int Dur, string Heard, string Image, string ImageMime,
     string MediaId = "", string MediaMime = "", bool MediaExpired = false,
-    string Uid = "", string FileName = "", long Bytes = 0);
+    string Uid = "", string FileName = "", long Bytes = 0,
+    // 1.91.78 起消息可带引用快照；服务端只认 id+text 非空，其余字段供客户端显示
+    QuoteRef? Quote = null);
+
+// 引用快照（pendingQuote 形状照 web）：id 用字符串，at 用消息时间戳
+public sealed record QuoteRef(string Id, string Who, string Text, long At, string Kind);
+
+// locate 结果：消息为空时用 Reason 提示；Unsupported=旧服务端不认识这个接口
+public sealed record LocateResult(Msg? Message, string Reason, bool Unsupported);
 
 public sealed record Page(List<Msg> Messages, long OldestAt, bool HasMore, int FileIndex, int FileTotal);
+
+// 取票失败（网络/服务端拒绝），与「连接断了」分开提示。
+public sealed class StreamTicketException : Exception
+{
+    public StreamTicketException(string reason) : base(reason) { }
+}
 
 public sealed class Api : IDisposable
 {
     public string Base { get; }
     public string Token { get; set; } = "";
+
+    // 服务端版本（api/state.version），决定 SSE 走票据还是老 ?token=。
+    public string ServerVersion { get; set; } = "";
+    // true = 老服务端，没有 /api/stream-ticket，退回 ?token=。
+    public bool LegacyStream { get; set; }
+    // SSE 读超时：服务端 25s 一次心跳，60s 没数据判定假死。
+    public TimeSpan StreamIdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
+    // 会话失效（401 或 200+{ok:false,reason:'没登录'}）只通知一次，避免刷屏。
+    public event Action? SessionExpired;
+    private int _sessionNotified;
+
+    public void ResetSessionNotified() => Interlocked.Exchange(ref _sessionNotified, 0);
+
+    private void NoteSessionExpired()
+    {
+        if (Interlocked.Exchange(ref _sessionNotified, 1) == 0) SessionExpired?.Invoke();
+    }
 
     // 三档超时：普通 20s、慢接口 180s、SSE 无限。
     private readonly HttpClient _http;
@@ -88,9 +120,15 @@ public sealed class Api : IDisposable
         {
             using var res = await client.SendAsync(Req(m, path, body), ct);
             var text = await res.Content.ReadAsStringAsync(ct);
+            // /api/stream、/api/media 之外，真正的 401 也代表会话没了
+            if ((int)res.StatusCode == 401) NoteSessionExpired();
             if (string.IsNullOrWhiteSpace(text)) return new JsonObject { ["ok"] = res.IsSuccessStatusCode };
-            try { return JsonNode.Parse(text) as JsonObject ?? new JsonObject { ["ok"] = false }; }
+            JsonObject parsed;
+            try { parsed = JsonNode.Parse(text) as JsonObject ?? new JsonObject { ["ok"] = false }; }
             catch { return new JsonObject { ["ok"] = false, ["reason"] = "服务端回的不是 JSON" }; }
+            // 新服务端未登录回 200 + {ok:false,reason:'没登录'}，同样按会话失效处理
+            if (!Ok(parsed) && ReasonOf(parsed).Contains("没登录")) NoteSessionExpired();
+            return parsed;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -122,7 +160,21 @@ public sealed class Api : IDisposable
 
     public Task<JsonObject> State() => Call(HttpMethod.Get, "api/state");
 
-    public Task<JsonObject> Logout() => Call(HttpMethod.Post, "api/logout");
+    public Task<JsonObject> Logout(CancellationToken ct = default) => Call(HttpMethod.Post, "api/logout", null, ct);
+
+    // 本地优先退出：服务端注销只是 best-effort，断网时最多等几秒，不能挡住回登录页
+    public async Task<JsonObject> Logout(TimeSpan timeout)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(timeout);
+            return await Call(HttpMethod.Post, "api/logout", null, cts.Token);
+        }
+        catch
+        {
+            return new JsonObject { ["ok"] = false };
+        }
+    }
 
     // mode: last/prev 按文件片取，page 按条数分页（旧接口）。
     public async Task<Page> MessagesPage(string mode = "last", long before = 0, int limit = 100, CancellationToken ct = default)
@@ -155,6 +207,19 @@ public sealed class Api : IDisposable
     public async Task<List<Msg>> Messages(CancellationToken ct = default) =>
         (await MessagesPage("last", 0, 100, ct)).Messages;
 
+    // 点引用块时本地没找到：按完整 id 反查，找到再往前翻页定位。
+    public async Task<LocateResult> Locate(string id, CancellationToken ct = default)
+    {
+        var key = (id ?? "").Trim();
+        // 服务端同样要求 id 长度 >= 6，短 id 直接当找不到
+        if (key.Length < 6) return new LocateResult(null, "那条消息已经找不到了", false);
+        var r = await Call(HttpMethod.Get, "api/messages/locate?id=" + Uri.EscapeDataString(key), null, ct);
+        if (Ok(r) && r["message"] is JsonObject o) return new LocateResult(ParseMsg(o), "", false);
+        var reason = ReasonOf(r, "那条消息已经找不到了");
+        var unsupported = reason.Contains("不认识这个接口") || reason.Contains("没有这个接口") || reason.Contains("Not Found");
+        return new LocateResult(null, reason, unsupported);
+    }
+
     private static Msg ParseMsg(JsonObject o) => new(
         S(o, "id"), S(o, "who", "bot"), S(o, "text"), S(o, "kind", "text"),
         o["t"]?.GetValue<long>() ?? 0, S(o, "sticker"), S(o, "name"), S(o, "caption"),
@@ -162,19 +227,95 @@ public sealed class Api : IDisposable
         S(o, "image"), S(o, "imageMime"),
         S(o, "mediaId"), S(o, "mediaMime"),
         o["mediaExpired"] is JsonValue ev && ev.TryGetValue<bool>(out var expired) && expired,
-        S(o, "uid"), S(o, "fileName"), o["bytes"]?.GetValue<long>() ?? 0);
+        S(o, "uid"), S(o, "fileName"), o["bytes"]?.GetValue<long>() ?? 0,
+        ParseQuote(o["quote"] as JsonObject));
+
+    private static QuoteRef? ParseQuote(JsonObject? o)
+    {
+        if (o is null) return null;
+        var id = S(o, "id").Trim();
+        var text = S(o, "text").Trim();
+        if (id.Length == 0 || text.Length == 0) return null; // 服务端 cleanQuote 同规则：id/text 都要有
+        return new QuoteRef(id, S(o, "who", "user") == "bot" ? "bot" : "user", text,
+            o["at"]?.GetValue<long>() ?? 0, S(o, "kind", "text"));
+    }
+
+    // 发送时带完整快照，不能只传 id（服务端 cleanQuote 会把只有 id 的丢掉）
+    public static JsonObject QuoteToJson(QuoteRef q) => new()
+    {
+        ["id"] = q.Id,
+        ["who"] = q.Who == "bot" ? "bot" : "user",
+        ["text"] = q.Text,
+        ["at"] = q.At,
+        ["kind"] = q.Kind.Length > 0 ? q.Kind : "text",
+    };
+
+    private static JsonObject WithQuote(JsonObject body, JsonNode? quote)
+    {
+        if (quote is not null) body["quote"] = quote.DeepClone();
+        return body;
+    }
 
     private static string S(JsonObject o, string key, string def = "") =>
         o[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : def;
 
-    public Task<JsonObject> SendText(string text) =>
-        Call(HttpMethod.Post, "api/messages", new JsonObject { ["text"] = text });
+    public static bool Ok(JsonObject? r) =>
+        r?["ok"] is JsonValue v && v.TryGetValue<bool>(out var ok) && ok;
 
-    public Task<JsonObject> SendSticker(string md5) =>
-        Call(HttpMethod.Post, "api/messages", new JsonObject { ["sticker"] = md5 });
+    // 服务端失败字段：memory/organs 等接口用 message，其余用 reason
+    public static string ReasonOf(JsonObject? r, string fallback = "")
+    {
+        if (r?["reason"] is JsonValue rv && rv.TryGetValue<string>(out var rs) && !string.IsNullOrWhiteSpace(rs)) return rs;
+        if (r?["message"] is JsonValue mv && mv.TryGetValue<string>(out var ms) && !string.IsNullOrWhiteSpace(ms)) return ms;
+        return fallback;
+    }
 
-    public Task<JsonObject> SendVoice(string base64, string mime, int dur) =>
-        Call(HttpMethod.Post, "api/messages", new JsonObject
+    public static int VersionCompare(string a, string b)
+    {
+        var pa = a.Split('.');
+        var pb = b.Split('.');
+        for (var i = 0; i < Math.Max(pa.Length, pb.Length); i++)
+        {
+            var x = i < pa.Length && int.TryParse(pa[i], out var xv) ? xv : 0;
+            var y = i < pb.Length && int.TryParse(pb[i], out var yv) ? yv : 0;
+            if (x != y) return x.CompareTo(y);
+        }
+        return 0;
+    }
+
+    // 新协议：POST /api/stream-ticket 换一次性票据，SSE 用 ?ticket=。
+    // 老服务端（version < 1.78.91 或接口不存在）返回 null，调用方退回 ?token=。
+    public async Task<string?> StreamTicketAsync(CancellationToken ct = default)
+    {
+        if (LegacyStream) return null;
+        if (ServerVersion.Length > 0 && VersionCompare(ServerVersion, "1.78.91") < 0)
+        {
+            LegacyStream = true;
+            return null;
+        }
+        var r = await Post("api/stream-ticket", new JsonObject(), ct);
+        if (Ok(r))
+        {
+            var t = S(r, "ticket");
+            if (t.Length > 0) return t;
+        }
+        var reason = ReasonOf(r);
+        if (reason.Contains("不认识这个接口") || reason.Contains("没有这个接口") || reason.Contains("Not Found"))
+        {
+            LegacyStream = true;
+            return null;
+        }
+        throw new StreamTicketException(reason.Length > 0 ? reason : "拿不到票据");
+    }
+
+    public Task<JsonObject> SendText(string text, JsonNode? quote = null) =>
+        Call(HttpMethod.Post, "api/messages", WithQuote(new JsonObject { ["text"] = text }, quote));
+
+    public Task<JsonObject> SendSticker(string md5, JsonNode? quote = null) =>
+        Call(HttpMethod.Post, "api/messages", WithQuote(new JsonObject { ["sticker"] = md5 }, quote));
+
+    public Task<JsonObject> SendVoice(string base64, string mime, int dur, JsonNode? quote = null) =>
+        Call(HttpMethod.Post, "api/messages", WithQuote(new JsonObject
         {
             ["voice"] = new JsonObject
             {
@@ -182,10 +323,10 @@ public sealed class Api : IDisposable
                 ["mime"] = mime,
                 ["dur"] = dur,
             },
-        });
+        }, quote));
 
-    public Task<JsonObject> SendImage(string base64, string mediaType, string name = "image") =>
-        Call(HttpMethod.Post, "api/messages", new JsonObject
+    public Task<JsonObject> SendImage(string base64, string mediaType, string name = "image", JsonNode? quote = null) =>
+        Call(HttpMethod.Post, "api/messages", WithQuote(new JsonObject
         {
             ["images"] = new JsonArray(new JsonObject
             {
@@ -193,18 +334,19 @@ public sealed class Api : IDisposable
                 ["mediaType"] = mediaType,
                 ["name"] = name,
             }),
-        });
+        }, quote));
 
-    public Task<JsonObject> SendFiles(IEnumerable<(string Base64, string Name, string Mime)> files) =>
-        Call(HttpMethod.Post, "api/messages", new JsonObject
+    public Task<JsonObject> SendFiles(IEnumerable<(string Base64, string Name, string Mime)> files, JsonNode? quote = null) =>
+        Call(HttpMethod.Post, "api/messages", WithQuote(new JsonObject
         {
             ["files"] = new JsonArray(files.Select(f => (JsonNode)new JsonObject
             {
                 ["data"] = f.Base64,
                 ["name"] = f.Name,
-                ["mime"] = f.Mime,
+                // 服务端读 files[].mediaType（写 mime 会落成 application/octet-stream，跨端预览坏）
+                ["mediaType"] = f.Mime,
             }).ToArray()),
-        });
+        }, quote));
 
     public Task<JsonObject> Transcribe(string base64, string mime) =>
         CallSlow(HttpMethod.Post, "api/voice", new JsonObject { ["data"] = base64, ["mime"] = mime });
@@ -230,6 +372,7 @@ public sealed class Api : IDisposable
             using var req = new HttpRequestMessage(HttpMethod.Get, url.StartsWith("http") ? url : Base + "/" + url.TrimStart('/'));
             if (Token.Length > 0) req.Headers.Add("Authorization", "Bearer " + Token);
             using var res = await _http.SendAsync(req, ct);
+            if ((int)res.StatusCode == 401) NoteSessionExpired();
             if (!res.IsSuccessStatusCode) return null;
             var bytes = await res.Content.ReadAsByteArrayAsync(ct);
             // 出错也回 200 + JSON，别当图片解
@@ -252,45 +395,77 @@ public sealed class Api : IDisposable
         FetchBytes("api/media/" + mediaId, ct);
 
     // 服务端只发 data: 行，event 留空按 message 处理，类型看 JSON 的 type。
-    public async Task StreamAsync(Action<Msg> onMessage, Action onOpen, CancellationToken ct, Action<bool>? onTyping = null,
-        Action<long, bool>? onHistory = null, Action? onRotate = null, Action<string>? onNudge = null, Action? onAzone = null)
+    // ticket 为 null 表示老服务端，退回 ?token=（新服务端校验 ticket，一次性）。
+    public async Task StreamAsync(string? ticket, Action<Msg> onMessage, Action onOpen, CancellationToken ct,
+        Action<bool>? onTyping = null, Action<long, bool>? onHistory = null, Action? onRotate = null,
+        Action<string>? onNudge = null, Action? onAzone = null, string chatId = "")
     {
-        using var req = Req(HttpMethod.Get, "api/stream?token=" + Uri.EscapeDataString(Token));
-        using var res = await _stream.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-        if (!res.IsSuccessStatusCode)
-            throw new HttpRequestException("SSE " + (int)res.StatusCode + " " + res.ReasonPhrase);
-        onOpen();
-        await using var stream = await res.Content.ReadAsStreamAsync(ct);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        string evt = "";
-        var data = new StringBuilder();
-        while (true)
+        var path = ticket is null
+            ? "api/stream?token=" + Uri.EscapeDataString(Token)
+            : "api/stream?ticket=" + Uri.EscapeDataString(ticket);
+        using var req = Req(HttpMethod.Get, path);
+        HttpResponseMessage res;
+        try
         {
-            var line = await reader.ReadLineAsync(ct);
-            if (line is null) break;
-            if (line.Length == 0)
+            using var conn = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            conn.CancelAfter(TimeSpan.FromSeconds(15));
+            res = await _stream.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, conn.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("连不上服务器（15 秒没响应）");
+        }
+        using (res)
+        {
+            if (!res.IsSuccessStatusCode)
+                throw new HttpRequestException("SSE " + (int)res.StatusCode + " " + res.ReasonPhrase);
+            onOpen();
+            await using var stream = await res.Content.ReadAsStreamAsync(ct);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            string evt = "";
+            var data = new StringBuilder();
+            while (true)
             {
-                Dispatch(evt, data.ToString(), onMessage, onTyping, onHistory, onRotate, onNudge, onAzone);
-                evt = "";
-                data.Clear();
+                idle.CancelAfter(StreamIdleTimeout);
+                string? line;
+                try
+                {
+                    line = await reader.ReadLineAsync(idle.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // 心跳每 25s 一次，超时说明连接假死，交给上层重连
+                    throw new TimeoutException("连接假死了（" + (int)StreamIdleTimeout.TotalSeconds + " 秒没收到数据）");
+                }
+                if (line is null) break;
+                if (line.Length == 0)
+                {
+                    Dispatch(evt, data.ToString(), onMessage, onTyping, onHistory, onRotate, onNudge, onAzone, chatId);
+                    evt = "";
+                    data.Clear();
+                }
+                else if (line[0] == ':')
+                {
+                    // SSE 注释行（: 开头，如心跳）
+                }
+                else if (line.StartsWith("event:")) evt = line[6..].Trim();
+                else if (line.StartsWith("data:")) data.Append(line[5..].TrimStart());
             }
-            else if (line[0] == ':')
-            {
-                // SSE 注释行（: 开头，如心跳）
-            }
-            else if (line.StartsWith("event:")) evt = line[6..].Trim();
-            else if (line.StartsWith("data:")) data.Append(line[5..].TrimStart());
         }
     }
 
     private static void Dispatch(string evt, string payload, Action<Msg> onMessage, Action<bool>? onTyping,
-        Action<long, bool>? onHistory, Action? onRotate, Action<string>? onNudge, Action? onAzone)
+        Action<long, bool>? onHistory, Action? onRotate, Action<string>? onNudge, Action? onAzone, string chatId)
     {
         if (payload.Length == 0) return;
         JsonObject? root;
         try { root = JsonNode.Parse(payload) as JsonObject; }
         catch { return; }
         if (root is null) return;
+        // 事件带 chatId 时只处理本会话的（多端/多会话隔离）
+        if (chatId.Length > 0 && root["chatId"] is JsonValue cv && cv.TryGetValue<string>(out var ec)
+            && ec.Length > 0 && ec != chatId) return;
         var type = evt.Length > 0 ? evt : S(root, "type");
         if (type == "message")
         {
@@ -310,7 +485,7 @@ public sealed class Api : IDisposable
         }
         else if (type == "rotate" && onRotate is not null)
         {
-            // 上下文满，服务端归档旧会话开新会话
+            // 上下文满，服务端换新会话继续（聊天记录都还在）
             onRotate();
         }
         else if (type == "nudge" && onNudge is not null)

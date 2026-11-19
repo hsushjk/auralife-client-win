@@ -20,6 +20,13 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, Msg> _msgs = new();
     private Api? _api;
     private CancellationTokenSource? _streamCts;
+    // SSE 重连：n 从 0 起，等待 min(30s, 1s*2^min(5,n))；断开/恢复提示各只弹一次
+    private int _streamRetries;
+    private bool _streamWasDown;
+    // 本会话 chatId（api/state 的 me.subject），过滤别的会话事件
+    private string _chatId = "";
+    // 录音起始时间：超过 60s 自动停止并发出（服务端只收 1~60s）
+    private DateTime _recStartedAt;
     private bool _typingSent;
     private bool _hasMore;
     private bool _loadingOlder;
@@ -39,6 +46,8 @@ public partial class MainWindow : Window
     private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
     private const int SW_RESTORE = 9;
     private readonly DispatcherTimer _voiceTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
+    // 录音计时：到 60s 自动停下来发出（服务端只收 1~60 秒）
+    private readonly DispatcherTimer _recTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private MediaPlayer? _voicePlayer;
     private Bubble? _voiceBubble;
     private bool _recording;
@@ -52,6 +61,8 @@ public partial class MainWindow : Window
     private string _lastDayKey = "";
     private int _unread;
     private string _search = "";
+    // 待引用消息：输入区上方的预览条，发送成功才清（失败保留好重试）
+    private QuoteRef? _pendingQuote;
     private readonly DispatcherTimer _draftTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(2.4) };
     // 头像 5 连击提示、第 6 击开调试面板，2.5s 内连点才累计
@@ -61,6 +72,10 @@ public partial class MainWindow : Window
     // 当前独立分节窗口，azone 事件重载空间列表用
     private SettingsWindow? _sectionWindow;
     private bool _closed;
+    private bool _loggingOut;
+    // 是否主人（角色 owner）：记忆/日志/调试入口都只给主人
+    private bool _isOwner;
+    private DebugWindow? _debugWindow;
     // 服务端给的 AI 名字（改名会跟随），默认 AuraLife 只是没拿到时的占位
     private string _botName = "AuraLife";
     private bool _stateLoading;
@@ -76,6 +91,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         MsgList.ItemsSource = _items;
         _voiceTimer.Tick += OnVoiceTick;
+        _recTimer.Tick += OnRecTick;
         _draftTimer.Tick += OnDraftTick;
         _toastTimer.Tick += (_, _) =>
         {
@@ -96,6 +112,7 @@ public partial class MainWindow : Window
         {
             _closed = true;
             _voiceTimer.Stop();
+            _recTimer.Stop();
             _draftTimer.Stop();
             _toastTimer.Stop();
             _stateTimer.Stop();
@@ -120,6 +137,7 @@ public partial class MainWindow : Window
             if (token.Length > 0 && b.Length > 0)
             {
                 _api = new Api(b) { Token = token };
+                _api.SessionExpired += OnSessionExpired;
                 ShowChat();
                 _ = StartAsync();
             }
@@ -199,7 +217,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ConnectMsg.Text = "连不上：" + ex.Message;
+            ConnectMsg.Text = "连接失败：" + ex.Message;
         }
         finally
         {
@@ -219,11 +237,26 @@ public partial class MainWindow : Window
         if (r["token"] is JsonValue tv && tv.TryGetValue<string>(out var token)) api.Token = token;
         try { _streamCts?.Cancel(); } catch { }
         _api?.Dispose();
+        api.SessionExpired += OnSessionExpired;
         _api = api;
         Save(api.Token);
         ShowChat();
         await StartAsync();
         return null;
+    }
+
+    // 会话失效：token 过期，或服务端回 200 + {ok:false,reason:'没登录'} / 401。
+    // 不能只提示，否则界面停在假在线状态，后续操作全失败。
+    private void OnSessionExpired()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(OnSessionExpired));
+            return;
+        }
+        if (_closed || _api is null) return;
+        Toast("登录状态失效了，请重新登录。");
+        DoLogout();
     }
 
     private void ShowChat()
@@ -254,7 +287,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            StateText.Text = "聊天记录拉不下来：" + ex.Message;
+            StateText.Text = "读不到消息：" + ex.Message;
         }
         _ = LoadAvatarAsync();
         _ = LoadWallpaperAsync();
@@ -270,6 +303,13 @@ public partial class MainWindow : Window
         try
         {
             var s = await api.State();
+            // 服务端版本决定 SSE 走票据还是老 ?token=
+            var ver = s["version"] is JsonValue vv && vv.TryGetValue<string>(out var vs) ? vs : "";
+            if (ver.Length > 0) api.ServerVersion = ver;
+            // 引用是 1.91.78 新增：旧服务端隐藏「引用这条」（发了也会被忽略）
+            Bubble.QuoteEnabled = ver.Length == 0 || Api.VersionCompare(ver, "1.91.78") >= 0;
+            // 本会话 chatId：SSE 事件按它过滤
+            if (s["me"] is JsonObject mm && mm["subject"] is JsonValue sj && sj.TryGetValue<string>(out var subj)) _chatId = subj;
             // 老服务端可能只在 api/config 里给名字
             var name = BotNameOf(s);
             if (name.Length == 0)
@@ -357,27 +397,17 @@ public partial class MainWindow : Window
         var cts = new CancellationTokenSource();
         _streamCts = cts;
         var ct = cts.Token;
+        _streamRetries = 0;
+        _streamWasDown = false;
         _ = Task.Run(async () =>
         {
             while (!ct.IsCancellationRequested)
             {
+                // 1) 每次（重）连都重新取一次性票据；老服务端返回 null 则退回 ?token=
+                string? ticket = null;
                 try
                 {
-                    await api.StreamAsync(
-                        onMessage: m => Dispatcher.Invoke(() => AddMessage(m)),
-                        onOpen: () => Dispatcher.Invoke(() =>
-                        {
-                            StateText.Text = "已连接";
-                            // 每次连上/重连都补拉一次名字：启动时服务端可能还没起来
-                            _ = LoadStateAsync();
-                            _ = ResyncAsync();
-                        }),
-                        ct: ct,
-                        onTyping: on => Dispatcher.Invoke(() => StateText.Text = on ? "对方正在输入…" : "已连接"),
-                        onHistory: (oldest, more) => Dispatcher.Invoke(() => TrimBefore(oldest, more)),
-                        onRotate: () => Dispatcher.Invoke(() => _ = ReloadAfterRotateAsync()),
-                        onNudge: text => Dispatcher.Invoke(() => Toast("Ta 主动找你：" + (string.IsNullOrWhiteSpace(text) ? "想你了" : text))),
-                        onAzone: () => Dispatcher.Invoke(() => _sectionWindow?.RefreshSpace()));
+                    ticket = await api.StreamTicketAsync(ct);
                 }
                 catch (OperationCanceledException)
                 {
@@ -385,12 +415,74 @@ public partial class MainWindow : Window
                 }
                 catch (Exception ex)
                 {
-                    Dispatcher.Invoke(() => StateText.Text = "断了，3 秒后重连：" + ex.Message);
+                    if (ct.IsCancellationRequested) break;
+                    var reason = ex.Message;
+                    Dispatcher.Invoke(() =>
+                    {
+                        StateText.Text = "连接断了，正在自动重连…";
+                        if (_streamWasDown) return;
+                        _streamWasDown = true;
+                        Toast("实时连接凭证获取失败，正在重试…" + (reason.Length > 0 ? "（" + reason + "）" : ""));
+                    });
+                    await BackoffAsync(ct);
+                    continue;
+                }
+                // 2) 连接 SSE。ticket 一次性，绝不能让 EventSource 自动重放同一 URL
+                try
+                {
+                    await api.StreamAsync(
+                        ticket: ticket,
+                        onMessage: m => Dispatcher.Invoke(() => AddMessage(m)),
+                        onOpen: () => Dispatcher.Invoke(() =>
+                        {
+                            StateText.Text = "已连接";
+                            _streamRetries = 0;
+                            if (_streamWasDown)
+                            {
+                                _streamWasDown = false;
+                                Toast("连接恢复了");
+                            }
+                            // 每次连上/重连都补拉一次名字：启动时服务端可能还没起来
+                            _ = LoadStateAsync();
+                            // 断线期间漏掉的消息按 id 去重补拉
+                            _ = ResyncAsync();
+                        }),
+                        ct: ct,
+                        onTyping: on => Dispatcher.Invoke(() => StateText.Text = on ? _botName + " 正在输入…" : "已连接"),
+                        onHistory: (oldest, more) => Dispatcher.Invoke(() => TrimBefore(oldest, more)),
+                        onRotate: () => Dispatcher.Invoke(() => _ = ReloadAfterRotateAsync()),
+                        onNudge: text => Dispatcher.Invoke(() => Toast("Ta 主动找你：" + (string.IsNullOrWhiteSpace(text) ? "想你了" : text))),
+                        onAzone: () => Dispatcher.Invoke(() => _sectionWindow?.RefreshSpace()),
+                        chatId: _chatId);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    Dispatcher.Invoke(() =>
+                    {
+                        StateText.Text = "连接断了，正在自动重连…";
+                        if (_streamWasDown) return;
+                        _streamWasDown = true;
+                        Toast("连接断了，正在自动重连…" + (ex.Message.Length > 0 ? "（" + ex.Message + "）" : ""));
+                    });
                 }
                 if (ct.IsCancellationRequested) break;
-                try { await Task.Delay(3000, ct); } catch { break; }
+                await BackoffAsync(ct);
             }
         }, ct);
+    }
+
+    // 指数退避：1s,2s,4s,8s,16s,30s,30s…（对齐 web：min(30s, 1s*2^min(5,n))）
+    private async Task BackoffAsync(CancellationToken ct)
+    {
+        var n = Math.Min(5, _streamRetries);
+        if (_streamRetries < 5) _streamRetries++;
+        var ms = Math.Min(30000, 1000 * (int)Math.Pow(2, n));
+        try { await Task.Delay(ms, ct); } catch { }
     }
 
     private async Task ResyncAsync()
@@ -402,13 +494,30 @@ public partial class MainWindow : Window
             var lastT = _msgs.Values.Select(m => m.T).DefaultIfEmpty(0).Max();
             var page = await api.MessagesPage("last");
             var added = new List<Msg>();
+            var changed = 0;
             foreach (var m in page.Messages)
             {
-                if (m.Id.Length == 0 || _msgs.ContainsKey(m.Id)) continue;
+                if (m.Id.Length == 0) continue;
+                if (_msgs.TryGetValue(m.Id, out var old))
+                {
+                    // 同一 id 内容更新（heard/媒体信息）：补拉时也要刷新
+                    if (old == m) continue;
+                    _msgs[m.Id] = m;
+                    changed++;
+                    continue;
+                }
                 _msgs[m.Id] = m;
                 added.Add(m);
             }
             _hasMore = page.HasMore || _hasMore;
+            foreach (var m in page.Messages) ReconcilePending(m);
+            if (changed > 0)
+            {
+                RebuildRows(keepOffset: true);
+                UpdateOlder();
+                UpdateUnread();
+                return;
+            }
             if (added.Count == 0) return;
             if (added.All(m => m.T >= lastT))
             {
@@ -427,7 +536,7 @@ public partial class MainWindow : Window
         catch { }
     }
 
-    // rotate：旧会话归档开新会话，清缓存重拉
+    // rotate：上下文满、服务端换新的一段继续。旧聊天记录都还在，不能清空列表也不能说「已归档」。
     private async Task ReloadAfterRotateAsync()
     {
         var api = _api;
@@ -435,18 +544,26 @@ public partial class MainWindow : Window
         try
         {
             var page = await api.MessagesPage("last");
-            _msgs.Clear();
+            var added = 0;
             foreach (var m in page.Messages)
-                if (m.Id.Length > 0) _msgs[m.Id] = m;
+            {
+                if (m.Id.Length == 0) continue;
+                if (_msgs.ContainsKey(m.Id)) { _msgs[m.Id] = m; continue; }
+                _msgs[m.Id] = m;
+                added++;
+            }
             _hasMore = page.HasMore;
-            _stickToBottom = true;
-            RebuildRows(keepOffset: false);
+            if (added > 0) RebuildRows(keepOffset: false);
             UpdateOlder();
-            Scroll.ScrollToEnd();
+            if (_stickToBottom && added > 0) Scroll.ScrollToEnd();
+            // 非聊天页（窗口不在前台）用短文案；聊天页用完整文案
+            Toast(IsActive
+                ? "这一段聊得有点长了，接着换新的一段继续（之前的聊天记录都还在）"
+                : "刚才那段聊得长，已经换到新的一段继续");
         }
         catch (Exception ex)
         {
-            StateText.Text = "会话已归档，重拉记录失败：" + ex.Message;
+            StateText.Text = "换新会话后重拉记录失败：" + ex.Message;
         }
     }
 
@@ -578,12 +695,26 @@ public partial class MainWindow : Window
 
     private void AddMessage(Msg m)
     {
+        var isNew = true;
         if (m.Id.Length > 0)
         {
-            if (_msgs.ContainsKey(m.Id)) return;
-            _msgs[m.Id] = m;
+            if (_msgs.TryGetValue(m.Id, out _))
+            {
+                // 同一 id 会重发（如语音转写补 heard）：按 id upsert，不能追加成两条
+                isNew = false;
+                _msgs[m.Id] = m;
+                ReplaceBubble(m);
+            }
+            else
+            {
+                _msgs[m.Id] = m;
+            }
         }
-        AppendRealRow(m, loadPic: true);
+        if (isNew)
+        {
+            ReconcilePending(m);
+            AppendRealRow(m, loadPic: true);
+        }
         if (_stickToBottom) Scroll.ScrollToEnd();
         if (m.Who != "user" && (!IsActive || !_stickToBottom))
         {
@@ -591,6 +722,40 @@ public partial class MainWindow : Window
             if (!IsActive) Notify(m);
         }
         UpdateUnread();
+    }
+
+    // 服务端回显/补拉回来的真实消息到了：把还在列表里的乐观气泡按内容对上并移除，
+    // 这样 SSE 断线时自己发的消息不会「消失」，也不会出现重复两条。
+    private void ReconcilePending(Msg m)
+    {
+        if (m.Who != "user") return;
+        foreach (var b in _pendingRows.ToList())
+        {
+            var o = b.Out;
+            if (o is null || o.Kind != m.Kind) continue;
+            var match = o.Kind switch
+            {
+                "text" => o.Text == m.Text,
+                "file" => o.Name == m.FileName || (m.Text.Length > 0 && m.Text.Contains(o.Name)),
+                _ => true, // 语音/图片/表情：同类即视为同一条（同一时间只可能有一条在发）
+            };
+            if (!match) continue;
+            RemoveRow(b);
+            return;
+        }
+    }
+
+    // 已有气泡原地换成新数据（Bubble 大部分字段 init-only，只能换实例）
+    private void ReplaceBubble(Msg m)
+    {
+        for (var i = 0; i < _items.Count; i++)
+        {
+            if (_items[i].Id != m.Id || _items[i].Out is not null) continue;
+            var fresh = MakeBubble(m);
+            _items[i] = fresh;
+            _ = LoadPicAsync(fresh, m);
+            return;
+        }
     }
 
     private void TrimBefore(long oldest, bool hasMore)
@@ -643,7 +808,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            StateText.Text = "更早的记录没拉到：" + ex.Message;
+            StateText.Text = "没取到更早的记录：" + ex.Message;
         }
         finally
         {
@@ -667,7 +832,7 @@ public partial class MainWindow : Window
 
     private void UpdateOlder()
     {
-        OlderBtn.Content = _loadingOlder ? "正在加载…" : "查看更早的记录";
+        OlderBtn.Content = _loadingOlder ? "正在取…" : "查看更早的记录";
         OlderBtn.IsEnabled = !_loadingOlder;
         OlderBtn.Visibility = _hasMore ? Visibility.Visible : Visibility.Collapsed;
         OlderHint.Visibility = !_hasMore && _items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -779,9 +944,10 @@ public partial class MainWindow : Window
             };
         if (expired) body = m.Kind switch
         {
-            "voice" => "语音已过期",
-            "file" => "[文件已过期]",
-            _ => "[图片已过期]",
+            // 语音过期但有转写时，按 web 的做法只显示「听成了：…」
+            "voice" => m.Heard.Trim().Length > 0 ? "" : "[语音已过期]",
+            "file" => "文件已经过期了",
+            _ => "图片已经过期了",
         };
 
         var t = m.T > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(m.T).ToLocalTime() : DateTimeOffset.Now;
@@ -802,6 +968,7 @@ public partial class MainWindow : Window
             VoiceTotalSec = voice ? m.Dur : 0,
             VoiceLen = voiceLen,
             VoiceLenIdle = voiceLen,
+            Heard = m.Kind == "voice" ? m.Heard.Trim() : "",
             VoiceVisibility = voice ? Visibility.Visible : Visibility.Collapsed,
             PlainTextVisibility = media || voice || fileOk ? Visibility.Collapsed : Visibility.Visible,
             MediaId = m.MediaId,
@@ -809,6 +976,9 @@ public partial class MainWindow : Window
             FileSizeText = file ? FileSizeTextOf(m.Bytes) : "",
             FileVisibility = fileOk ? Visibility.Visible : Visibility.Collapsed,
             FileBtnText = fileOk && m.MediaId.Length > 0 && _filePaths.ContainsKey(m.MediaId) ? "打开" : "下载",
+            QuoteId = m.Quote?.Id ?? "",
+            QuoteName = m.Quote is null ? "" : (m.Quote.Who == "bot" ? _botName : "你"),
+            QuoteText = m.Quote?.Text ?? "",
         };
     }
 
@@ -890,11 +1060,17 @@ public partial class MainWindow : Window
     {
         var api = _api;
         if (api is null) return;
+        // 待引用挂到这次发送上：成功才清预览条（失败保留，方便原样重试）
+        if (o.Quote is null && _pendingQuote is not null) o = CloneWithQuote(o, _pendingQuote);
         var row = AddPendingRow(o);
         var (ok, reason) = await TrySendAsync(api, o);
         if (ok)
         {
-            RemoveRow(row);
+            // 不能立刻 RemoveRow：服务端 POST /api/messages 只回 {ok:true}，
+            // 真实消息要等 SSE 回显；以前直接移除，SSE 一断用户就看着自己消息消失。
+            // 这里保留乐观气泡（清掉「发送中」），SSE 回显/补拉时按内容对上调 RemoveRow。
+            row.MarkSent();
+            if (o.Quote is not null) ClearPendingQuote();
             if (clearInput is not null && InputBox.Text.Trim() == clearInput) InputBox.Clear();
             if (o.Kind == "text") ClearDraft();
         }
@@ -903,6 +1079,18 @@ public partial class MainWindow : Window
             row.MarkFailed(reason);
         }
     }
+
+    private static Outbox CloneWithQuote(Outbox o, QuoteRef q) => new()
+    {
+        Kind = o.Kind,
+        Text = o.Text,
+        B64 = o.B64,
+        Mime = o.Mime,
+        Name = o.Name,
+        Dur = o.Dur,
+        StickerMd5 = o.StickerMd5,
+        Quote = q,
+    };
 
     private Bubble AddPendingRow(Outbox o)
     {
@@ -918,6 +1106,9 @@ public partial class MainWindow : Window
             NormalBg = bg,
             Out = o,
             PlainTextVisibility = Visibility.Visible,
+            QuoteId = o.Quote?.Id ?? "",
+            QuoteName = o.Quote is null ? "" : (o.Quote.Who == "bot" ? _botName : "你"),
+            QuoteText = o.Quote?.Text ?? "",
         };
         b.MarkSending();
         _pendingRows.Add(b);
@@ -942,7 +1133,9 @@ public partial class MainWindow : Window
         var (ok, reason) = await TrySendAsync(api, o);
         if (ok)
         {
-            RemoveRow(b);
+            b.MarkSent();
+            // 重试成功也算发送成功：清掉同一引用的预览条
+            if (o.Quote is not null && _pendingQuote is not null && _pendingQuote.Id == o.Quote.Id) ClearPendingQuote();
             if (o.Kind == "text" && InputBox.Text.Trim() == o.Text) InputBox.Clear();
             if (o.Kind == "text") ClearDraft();
         }
@@ -963,21 +1156,22 @@ public partial class MainWindow : Window
         JsonObject r;
         try
         {
+            var q = o.Quote is null ? null : Api.QuoteToJson(o.Quote);
             r = o.Kind switch
             {
-                "image" => await api.SendImage(o.B64, o.Mime, o.Name),
-                "voice" => await api.SendVoice(o.B64, o.Mime, o.Dur),
-                "sticker" => await api.SendSticker(o.StickerMd5),
-                "file" => await api.SendFiles(new[] { (o.B64, o.Name, o.Mime) }),
-                _ => await api.SendText(o.Text),
+                "image" => await api.SendImage(o.B64, o.Mime, o.Name, q),
+                "voice" => await api.SendVoice(o.B64, o.Mime, o.Dur, q),
+                "sticker" => await api.SendSticker(o.StickerMd5, q),
+                "file" => await api.SendFiles(new[] { (o.B64, o.Name, o.Mime) }, q),
+                _ => await api.SendText(o.Text, q),
             };
         }
         catch (Exception ex)
         {
-            return (false, "网络不通：" + ex.Message);
+            return (false, "没发出去：" + ex.Message);
         }
         if (OkOf(r)) return (true, "");
-        return (false, ReasonOf(r, "服务端没接收"));
+        return (false, ReasonOf(r, "没发出去"));
     }
 
     private static bool OkOf(JsonObject? r) =>
@@ -986,6 +1180,7 @@ public partial class MainWindow : Window
     private static string ReasonOf(JsonObject? r, string fallback)
     {
         if (r?["reason"] is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s)) return s;
+        if (r?["message"] is JsonValue mv && mv.TryGetValue<string>(out var ms) && !string.IsNullOrWhiteSpace(ms)) return ms;
         return fallback;
     }
 
@@ -1070,13 +1265,19 @@ public partial class MainWindow : Window
             StateText.Text = "正在压图…";
             var name = Path.GetFileName(dlg.FileName);
             var (b64, mime) = await Task.Run(() => ImageUtil.Prepare(dlg.FileName));
+            if (b64.Length * 3L / 4 > 10L * 1024 * 1024)
+            {
+                StateText.Text = "已连接";
+                Toast("图片太大（最多 10MB）");
+                return;
+            }
             StateText.Text = "已连接";
             await SendOutAsync(new Outbox { Kind = "image", B64 = b64, Mime = mime, Name = name });
         }
         catch (Exception ex)
         {
             StateText.Text = "已连接";
-            Toast("图片发不出去：" + ex.Message);
+            Toast("没发出去：" + ex.Message);
         }
     }
 
@@ -1099,10 +1300,13 @@ public partial class MainWindow : Window
                 Toast("这是空文件");
                 return;
             }
-            if (info.Length > 64L * 1024 * 1024)
+            // 服务端上限：请求体 32MB，files[].data（base64）≥30MB 会被静默丢弃。
+            // 原始文件按 4/3 膨胀，约 22.5MB 起就不安全，这里按 base64 长度做拦截。
+            var b64Len = (info.Length + 2) / 3 * 4;
+            if (b64Len >= 30L * 1024 * 1024)
             {
                 StateText.Text = "已连接";
-                Toast("文件太大（超过 64 MB）");
+                Toast("文件太大（传输编码后超过 30MB 上限），拆开发或换小的");
                 return;
             }
             var bytes = await File.ReadAllBytesAsync(dlg.FileName);
@@ -1119,7 +1323,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             StateText.Text = "已连接";
-            Toast("文件发不出去：" + ex.Message);
+            Toast("没发出去：" + ex.Message);
         }
     }
 
@@ -1145,7 +1349,7 @@ public partial class MainWindow : Window
             var bytes = await api.MediaBytes(b.MediaId);
             if (bytes is null || bytes.Length == 0)
             {
-                Toast("这个文件取不到了（可能过期了）");
+                Toast("文件已经过期了");
                 return;
             }
             var name = b.FileName.Length > 0 ? b.FileName : "file";
@@ -1217,21 +1421,43 @@ public partial class MainWindow : Window
     private void OnVoice(object sender, RoutedEventArgs e)
     {
         if (_api is null) return;
-        if (!_recording)
+        if (!_recording) StartRecording();
+        else StopRecordingAndSend();
+    }
+
+    private void StartRecording()
+    {
+        var err = Mci.Start();
+        if (err.Length > 0)
         {
-            var err = Mci.Start();
-            if (err.Length > 0)
-            {
-                StateText.Text = "录音起不来：" + err;
-                return;
-            }
-            _recording = true;
-            VoiceGlyph.Text = "\uE71A";
-            VoiceBtn.SetCurrentValue(BackgroundProperty, RecBg);
-            StateText.Text = "正在录音…再点一下发出去";
+            StateText.Text = "录音起不来：" + err;
             return;
         }
+        _recording = true;
+        _recStartedAt = DateTime.UtcNow;
+        VoiceGlyph.Text = "\uE71A";
+        VoiceBtn.SetCurrentValue(BackgroundProperty, RecBg);
+        StateText.Text = "正在录音…再点一下发出去（最长 60 秒）";
+        _recTimer.Start();
+    }
 
+    // 60 秒自动停下来发出去：服务端只收 1~60 秒，超了会拒
+    private void OnRecTick(object? sender, EventArgs e)
+    {
+        if (!_recording)
+        {
+            _recTimer.Stop();
+            return;
+        }
+        if ((DateTime.UtcNow - _recStartedAt).TotalSeconds < 60) return;
+        _recTimer.Stop();
+        StopRecordingAndSend();
+    }
+
+    private void StopRecordingAndSend()
+    {
+        if (!_recording) return;
+        _recTimer.Stop();
         _recording = false;
         VoiceGlyph.Text = "\uE720";
         VoiceBtn.ClearValue(BackgroundProperty);
@@ -1242,8 +1468,14 @@ public partial class MainWindow : Window
             StateText.Text = "这段没录上：" + (Mci.LastError.Length > 0 ? Mci.LastError : "未知原因");
             return;
         }
+        var dur = got.Value.Dur;
+        if (dur < 1 || dur > 60)
+        {
+            Toast("语音条要 1 到 60 秒");
+            return;
+        }
         StateText.Text = "已连接";
-        _ = SendOutAsync(new Outbox { Kind = "voice", B64 = got.Value.Base64, Mime = "audio/wav", Dur = got.Value.Dur });
+        _ = SendOutAsync(new Outbox { Kind = "voice", B64 = got.Value.Base64, Mime = "audio/wav", Dur = dur });
     }
 
     private async void OnSticker(object sender, RoutedEventArgs e)
@@ -1269,7 +1501,7 @@ public partial class MainWindow : Window
             {
                 StickerList.Children.Add(new TextBlock
                 {
-                    Text = "表情库还是空的",
+                    Text = "表情库还是空的；去设置里传几张",
                     Foreground = Theme.Brush("Dim"),
                     Margin = new Thickness(8),
                 });
@@ -1339,6 +1571,138 @@ public partial class MainWindow : Window
         if ((sender as FrameworkElement)?.DataContext is Bubble b && b.IsDivider) e.Handled = true;
     }
 
+    // ---- 引用（v1.91.78）----
+
+    private void ShowPendingQuote()
+    {
+        if (_pendingQuote is null)
+        {
+            QuoteBarText.Text = "";
+            QuoteBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var name = _pendingQuote.Who == "bot" ? _botName : "你";
+        QuoteBarText.Text = $"引用 {name}：{_pendingQuote.Text}";
+        QuoteBar.Visibility = Visibility.Visible;
+    }
+
+    private void ClearPendingQuote()
+    {
+        if (_pendingQuote is null) return;
+        _pendingQuote = null;
+        ShowPendingQuote();
+    }
+
+    private void OnCancelQuote(object sender, RoutedEventArgs e) => ClearPendingQuote();
+
+    // 右键菜单「引用这条」：DataContext 是这一行的 Bubble
+    private void OnQuoteMessage(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not Bubble b || b.IsDivider) return;
+        if (b.Id.Length == 0 || !_msgs.TryGetValue(b.Id, out var m)) return;
+        _pendingQuote = new QuoteRef(
+            m.Id,
+            m.Who == "bot" ? "bot" : "user",
+            QuoteSummary(m),
+            m.T,
+            m.Kind.Length > 0 ? m.Kind : "text");
+        ShowPendingQuote();
+        InputBox.Focus();
+    }
+
+    // 点气泡里的引用块：跳到被引用的那条
+    private void OnQuoteBubbleClick(object sender, MouseButtonEventArgs e)
+    {
+        e.Handled = true; // 别让父级气泡点击去播语音/开大图
+        if ((sender as FrameworkElement)?.DataContext is not Bubble b) return;
+        if (b.QuoteId.Length == 0) return;
+        _ = FocusQuotedAsync(b.QuoteId);
+    }
+
+    // 摘要规则与 web/app.js、服务端 src/chat/quote.js 一致
+    private static string QuoteSummary(Msg m)
+    {
+        var text = m.Kind switch
+        {
+            "voice" => m.Heard.Trim().Length > 0
+                ? "[语音] " + m.Heard.Trim()
+                : (m.Text.Trim().Length > 0 ? m.Text : "[语音]"),
+            "image" => "[图片]",
+            "sticker" => "[表情" + (m.Name.Trim().Length > 0 ? " " + m.Name.Trim() : "") + "]",
+            "file" => ("[文件] " + m.FileName).Trim(),
+            _ => m.Text,
+        };
+        text = text.Trim();
+        if (text.Length == 0) text = "[消息]";
+        return text.Length > 300 ? text[..300] : text;
+    }
+
+    private async Task FocusQuotedAsync(string id)
+    {
+        var key = id.Trim();
+        if (key.Length == 0) return;
+        // 搜索过滤时目标可能没进列表，先退出搜索再找
+        if (_search.Length > 0) CloseSearch();
+
+        var row = FindRowById(key);
+        if (row is null)
+        {
+            var api = _api;
+            if (api is null)
+            {
+                Toast("那条消息不在当前加载的记录里");
+                return;
+            }
+            var loc = await api.Locate(key);
+            if (loc.Message is null)
+            {
+                // 旧服务端不认识 locate：按「不在当前加载的记录里」处理
+                Toast(loc.Unsupported
+                    ? "那条消息不在当前加载的记录里"
+                    : (loc.Reason.Length > 0 ? loc.Reason : "那条消息已经找不到了"));
+                return;
+            }
+            var fullId = loc.Message.Id;
+            var targetT = loc.Message.T;
+            var guard = 0;
+            while (FindRowById(fullId) is null && _hasMore && guard++ < 200)
+            {
+                var before = OldestLoadedT();
+                // 目标比当前最老还新却找不到：多半被过期清理了，别翻了
+                if (targetT > 0 && before > 0 && targetT > before) break;
+                await LoadOlderAsync();
+                if (OldestLoadedT() >= before) break; // 翻不动了
+            }
+            row = FindRowById(fullId);
+        }
+
+        if (row is null)
+        {
+            Toast("那条消息不在当前加载的记录里");
+            return;
+        }
+        ScrollToRow(row);
+    }
+
+    private Bubble? FindRowById(string id) =>
+        _items.FirstOrDefault(b => !b.IsDivider && b.Id == id);
+
+    private long OldestLoadedT() => _msgs.Count == 0 ? 0 : _msgs.Values.Min(m => m.T);
+
+    private void ScrollToRow(Bubble b)
+    {
+        try
+        {
+            if (MsgList.ItemContainerGenerator.ContainerFromItem(b) is not FrameworkElement container) return;
+            container.UpdateLayout();
+            var pos = container.TransformToAncestor(Scroll).Transform(new Point(0, 0));
+            var target = Scroll.VerticalOffset + pos.Y - (Scroll.ViewportHeight - container.ActualHeight) / 2;
+            Scroll.ScrollToVerticalOffset(Math.Max(0, target));
+            b.Flash();
+        }
+        catch { }
+    }
+
     private async Task PlayMediaVoiceAsync(Bubble b, string mediaId)
     {
         var api = _api;
@@ -1351,8 +1715,8 @@ public partial class MainWindow : Window
             if (path is null)
             {
                 b.VoiceLen = idle;
-                StateText.Text = "这条语音已经过期了";
-                Toast("这条语音已经过期了");
+                StateText.Text = "语音已经过期了";
+                Toast("语音已经过期了");
                 return;
             }
             PlayVoiceFile(b, path, deleteOnEnd: false);
@@ -1360,8 +1724,8 @@ public partial class MainWindow : Window
         catch
         {
             b.VoiceLen = idle;
-            StateText.Text = "这条语音已经过期了";
-            Toast("这条语音已经过期了");
+            StateText.Text = "语音已经过期了";
+            Toast("语音已经过期了");
         }
     }
 
@@ -1488,7 +1852,7 @@ public partial class MainWindow : Window
 
             if (bytes is null || bytes.Length == 0)
             {
-                Toast("这张图已经取不到了（可能过期了）");
+                Toast("图片已经过期了");
                 return;
             }
             var file = Path.Combine(PicturesDir(), $"aurachat-{DateTime.Now:yyyyMMdd-HHmmss}{ext}");
@@ -1522,7 +1886,7 @@ public partial class MainWindow : Window
             }
             if (bytes is null || bytes.Length == 0)
             {
-                Toast("这条语音已经过期了");
+                Toast("语音已经过期了");
                 return;
             }
             var file = Path.Combine(PicturesDir(), $"aurachat-voice-{DateTime.Now:yyyyMMdd-HHmmss}{ext}");
@@ -1563,6 +1927,12 @@ public partial class MainWindow : Window
 
     private void OnWindowKey(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.D && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            OpenDebugConsole();
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.Escape)
         {
             if (ImageViewer.Visibility == Visibility.Visible)
@@ -1770,33 +2140,89 @@ public partial class MainWindow : Window
 
     private void OnNavLogs(object sender, RoutedEventArgs e) => OpenSection("日志");
 
+    private void OnNavDebug(object sender, RoutedEventArgs e) => OpenDebugConsole();
+
     private void OnNavSettings(object sender, RoutedEventArgs e) => OnOpenSettings(sender, e);
 
-    // 第 5 击提示，第 6 击打开调试面板
+    // 5 击提示、第 6 击开/关调试台（对齐 web：2.5s 内连点，5 击提示，6 击生效）
     private void OnAvatarClick(object sender, MouseButtonEventArgs e)
     {
         if (_api is null) return;
         _avatarTaps++;
         _avatarTapTimer.Stop();
         _avatarTapTimer.Start();
+        if (_avatarTaps < 5) return;
         if (_avatarTaps == 5)
         {
-            Toast("再点一下打开调试面板");
+            if (!_isOwner)
+            {
+                _avatarTaps = 0;
+                Toast("只有主人能这么做。");
+                return;
+            }
+            Toast(DebugGate.Enabled ? "再点一下头像，确认关闭调试台" : "再点一下头像，确认打开调试台");
             return;
         }
-        if (_avatarTaps >= 6)
+        _avatarTaps = 0;
+        _avatarTapTimer.Stop();
+        if (DebugGate.Enabled)
         {
-            _avatarTaps = 0;
-            _avatarTapTimer.Stop();
-            OpenSection("调试");
+            DebugGate.Enabled = false;
+            UpdateDebugNav();
+            _debugWindow?.Close();
+            Toast("调试台已关闭");
+            return;
         }
+        DebugGate.Enabled = true;
+        UpdateDebugNav();
+        Toast("调试台已开启（左侧栏出现「调试」）");
+        // web 第 6 击会自动切到调试视图；Win 端对应打开独立调试台窗口
+        Dispatcher.BeginInvoke(new Action(() => OpenDebugConsole()), DispatcherPriority.Background);
     }
 
     private void SetOwnerNav(bool owner)
     {
+        _isOwner = owner;
         var v = owner ? Visibility.Visible : Visibility.Collapsed;
         NavMemoryBtn.Visibility = v;
         NavLogsBtn.Visibility = v;
+        UpdateDebugNav();
+    }
+
+    // 调试入口：主人 + 调试开关（debug.flag）都满足时，顶栏才出现「调试」
+    private void UpdateDebugNav()
+    {
+        NavDebugBtn.Visibility = _isOwner && DebugGate.Enabled ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OpenDebugConsole()
+    {
+        if (_closed) return;
+        if (_api is null)
+        {
+            Toast("还没连上服务器");
+            return;
+        }
+        if (!_isOwner)
+        {
+            Toast("只有主人能这么做。");
+            return;
+        }
+        // Ctrl+Shift+D 直接进入时把开关一并打开，出口仍走头像 6 击
+        if (!DebugGate.Enabled)
+        {
+            DebugGate.Enabled = true;
+            UpdateDebugNav();
+        }
+        if (_debugWindow is { IsVisible: true })
+        {
+            _debugWindow.Activate();
+            return;
+        }
+        var w = new DebugWindow(_api) { Owner = this };
+        w.Closed += (_, _) => _debugWindow = null;
+        _debugWindow = w;
+        w.Show();
     }
 
     private void OpenSection(string section)
@@ -1804,7 +2230,7 @@ public partial class MainWindow : Window
         if (_closed) return;
         if (_api is null)
         {
-            Toast("先连上服务器");
+            Toast("还没连上服务器");
             return;
         }
         var w = new SettingsWindow(_api, _api.Base, section, standalone: true) { Owner = this };
@@ -1824,7 +2250,7 @@ public partial class MainWindow : Window
         if (_closed) return;
         if (_api is null)
         {
-            Toast("先连上服务器再改设置");
+            Toast("还没连上服务器，改不了设置");
             return;
         }
         var w = new SettingsWindow(_api, _api.Base) { Owner = this };
@@ -1849,13 +2275,31 @@ public partial class MainWindow : Window
 
     private void DoLogout()
     {
-        try { _streamCts?.Cancel(); } catch { }
-        try { _api?.Dispose(); } catch { }
+        if (_loggingOut) return;
+        _loggingOut = true;
+        var oldApi = _api;
         _api = null;
+        try { _streamCts?.Cancel(); } catch { }
+        try { _streamCts?.Dispose(); } catch { }
         _streamCts = null;
+        // 本地优先：清完本地状态马上回登录页；通知服务端注销放后台尽力而为，断网也不阻塞（最多等 4 秒）。
+        if (oldApi is not null)
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await oldApi.Logout(TimeSpan.FromSeconds(4)); } catch { }
+                finally { try { oldApi.Dispose(); } catch { } }
+            });
+        }
+        try { _debugWindow?.Close(); } catch { }
+        _debugWindow = null;
+        _isOwner = false;
+        UpdateDebugNav();
         _msgs.Clear();
         _pendingRows.Clear();
         _items.Clear();
+        _pendingQuote = null;
+        ShowPendingQuote();
         _lastDayKey = "";
         _hasMore = false;
         _loadingOlder = false;
@@ -1879,5 +2323,6 @@ public partial class MainWindow : Window
         StateText.Text = "连接中…";
         TitleText.Text = _botName;
         try { if (File.Exists(DraftPath)) File.Delete(DraftPath); } catch { }
+        _loggingOut = false;
     }
 }

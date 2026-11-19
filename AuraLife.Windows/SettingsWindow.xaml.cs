@@ -47,6 +47,7 @@ public partial class SettingsWindow : Window
     };
 
     public bool LoggedOut { get; private set; }
+    private bool _denied;
 
     public SettingsWindow(Api api, string baseUrl, string? startSection = null, bool standalone = false)
     {
@@ -77,6 +78,7 @@ public partial class SettingsWindow : Window
         {
             _toastTimer.Stop();
             Theme.Changed -= OnThemeChanged;
+            _api.SessionExpired -= OnSessionExpired;
             try
             {
                 _ttsPlayer?.Stop();
@@ -85,8 +87,20 @@ public partial class SettingsWindow : Window
             catch { }
         };
         Theme.Changed += OnThemeChanged;
+        // 会话失效（token 过期/被删）：这个窗口自己先关掉，主窗口会接着回登录页
+        _api.SessionExpired += OnSessionExpired;
 
         _ = InitAsync(startSection);
+    }
+
+    private void OnSessionExpired()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!IsLoaded) return;
+            LoggedOut = true;
+            Close();
+        });
     }
 
     private async Task InitAsync(string? startSection)
@@ -110,15 +124,19 @@ public partial class SettingsWindow : Window
         }
         catch { }
 
-        // 独立页从主人导航进，状态读不到时别当访客
-        if (_standalone && !_owner)
-            _owner = startSection is "记忆" or "日志" or "调试";
+        // 独立页从主人导航进：状态读不到时不要冒充主人（客人能看到记忆/日志/调试是安全问题）
+        if (_standalone && !_owner && startSection is "记忆" or "日志" or "调试")
+        {
+            startSection = null;
+            _denied = true;
+        }
 
         // 主窗「日志」是独立页，设置里「日志」是大小那组，别串
         if (_standalone && startSection == "日志") startSection = "日志页";
 
         BuildNav();
         Navigate(startSection ?? (_owner ? "总开关" : "账号"));
+        if (_denied) Bad("只有主人能这么做。");
         await LoadWallpaperAsync();
     }
 
@@ -211,7 +229,6 @@ public partial class SettingsWindow : Window
         _sections["生命"] = BuildMoodAsync;
         _sections["记忆"] = BuildMemoryAsync;
         _sections["日志页"] = BuildLogsPageAsync;
-        _sections["调试"] = BuildDebugAsync;
     }
 
     private void BuildNav()
@@ -640,7 +657,10 @@ public partial class SettingsWindow : Window
         AddCard("关于",
             KV("客户端版本", ver),
             KV("平台", "Windows 桌面端 · WPF / .NET 9"),
-            KV("服务端版本", _serverVersion.Length > 0 ? _serverVersion : "—"));
+            KV("服务端版本", _serverVersion.Length > 0 ? _serverVersion : "—"),
+            KV("实时连接协议", _api is null ? "—"
+                : _api.LegacyStream ? "旧版兼容（?token=）" : "stream-ticket（一次性票据）"),
+            KV("最低服务端版本", "1.78.91"));
     }
 
     private Task BuildAboutAsync()
@@ -689,11 +709,18 @@ public partial class SettingsWindow : Window
             Btn("退出登录", DoLogout, "danger"));
     }
 
-    private async Task DoLogout()
+    private Task DoLogout()
     {
-        try { await _api.Logout(); } catch { }
+        // 本地优先：先清态关窗回登录页，服务端注销丢后台短超时 best-effort。
+        // 断网时旧实现要等 20s 才退，用户会以为卡死。
         LoggedOut = true;
+        var api = _api;
         Close();
+        _ = Task.Run(async () =>
+        {
+            try { await api.Logout(TimeSpan.FromSeconds(4)); } catch { }
+        });
+        return Task.CompletedTask;
     }
 
     private async Task BuildCacheAsync()
@@ -811,6 +838,7 @@ public partial class SettingsWindow : Window
     {
         "owner" => "主人（owner）",
         "social" => "访客（social）",
+        "guest" => "访客（guest）",
         "" => "—",
         _ => role,
     };

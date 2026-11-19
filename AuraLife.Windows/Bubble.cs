@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace AuraLife.Windows;
 
@@ -14,6 +15,8 @@ public sealed class Outbox
     public string Name { get; init; } = "image";
     public int Dur { get; init; }
     public string StickerMd5 { get; init; } = "";
+    // 发送时一并带上引用快照（成功后才清预览条）
+    public QuoteRef? Quote { get; init; }
 
     public string Label => Kind switch
     {
@@ -42,7 +45,50 @@ public sealed class Bubble : INotifyPropertyChanged
     public string VoiceLenIdle { get; init; } = "";
     public Visibility VoiceVisibility { get; init; } = Visibility.Collapsed;
 
+    // 服务端 ASR 转写后同 id 重发，带 heard：「听成了：…」
+    public string Heard { get; init; } = "";
+    public string HeardText => Heard.Length > 0 ? "听成了：" + Heard : "";
+    public Visibility HeardVisibility =>
+        Kind == "voice" && !IsDivider && Heard.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+
     public string MediaId { get; init; } = "";
+
+    // 1.91.78 起消息可带引用；旧服务端隐藏「引用这条」（发过去也会被忽略）
+    public static bool QuoteEnabled { get; set; } = true;
+
+    // 1.91.78 引用：正文上方的引用块（name/text 由 MainWindow 拼好）
+    public string QuoteId { get; init; } = "";
+    public string QuoteName { get; init; } = "";
+    public string QuoteText { get; init; } = "";
+    public Visibility QuoteVisibility =>
+        !IsDivider && QuoteId.Length > 0 && QuoteText.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    // 乐观气泡 id 为空、分隔行没有 id：右键菜单里不出现「引用这条」
+    public Visibility QuoteMenuVisibility =>
+        QuoteEnabled && !IsDivider && Id.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    // 定位跳转时的高亮描边（1.4s 后自动消失，对应 web 的 .msg.flash）
+    private Brush? _flashBrush;
+    public Brush? FlashBrush
+    {
+        get => _flashBrush;
+        private set { _flashBrush = value; Raise(nameof(FlashBrush)); }
+    }
+
+    private DispatcherTimer? _flashTimer;
+
+    public void Flash()
+    {
+        _flashTimer?.Stop();
+        FlashBrush = Theme.Brush("Accent");
+        _flashTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1400) };
+        _flashTimer.Tick += (_, _) =>
+        {
+            _flashTimer?.Stop();
+            _flashTimer = null;
+            FlashBrush = null;
+        };
+        _flashTimer.Start();
+    }
 
     public Visibility PlainTextVisibility { get; init; } = Visibility.Visible;
 

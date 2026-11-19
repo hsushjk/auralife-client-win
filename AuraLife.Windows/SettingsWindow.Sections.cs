@@ -168,7 +168,7 @@ public partial class SettingsWindow
 
         AddCard("回复节奏",
             Field("停顿几秒再回", wait, "你停下以后先等几秒，看你还发不发"),
-            Field("你在打字时先等几秒", typing, "看到你正在输入就再等等，免得两条回复撞在一起"),
+            Field("最多等几秒", typing, "看到你正在输入就再等等，免得两条回复撞在一起"),
             Btn("保存", async () =>
             {
                 var patch = new JsonObject
@@ -189,16 +189,20 @@ public partial class SettingsWindow
         var cfg = await LoadConfigAsync();
         if (cfg is null) return;
         var h = Sub(cfg, "history");
+        var c = Sub(cfg, "chat");
         var keep = Input(L(h["keepDays"], 30).ToString(), 110);
+        var win = Input(L(c["contextWindow"], 0).ToString(), 110);
 
         AddCard("聊天记录",
-            Field("保留天数", keep, "聊天记录、图片、语音一起按天清理"),
+            Field("聊天记录保留天数", keep, "只删聊天原文，不影响记忆（记忆事实永久保留）"),
+            Field("上下文窗口（tokens）", win, "0 = 自动读 DSH 平台的实际窗口。填 1000000 相当于 1M，按照 85% 预处理"),
             Text("聊完（空闲 2 分钟）后按每 100 条自动切成一个文件，一个文件就是界面的一页；翻到顶可以点「查看更早的记录」取上一页。图片和语音单独存放，过期后服务器和浏览器缓存一起清。", dim: true, size: 11),
             Btn("保存", async () =>
             {
                 var patch = new JsonObject
                 {
                     ["history"] = new JsonObject { ["keepDays"] = Math.Max(1, IntOf(keep.Text, 30)) },
+                    ["chat"] = new JsonObject { ["contextWindow"] = Math.Max(0, IntOf(win.Text, 0)) },
                 };
                 if (await PatchConfigAsync(patch)) await BuildHistoryAsync();
             }, "primary"));
@@ -210,7 +214,7 @@ public partial class SettingsWindow
         var cfg = await LoadConfigAsync();
         if (cfg is null) return;
         var l = Sub(cfg, "logs");
-        var mb = Input(L(l["maxMB"], 4).ToString(), 110);
+        var mb = Input(L(l["maxMB"], 2).ToString(), 110);
 
         AddCard("日志",
             Field("占用空间（MB）", mb, "日志只放在内存里，不落盘；超过这个大小就丢掉最旧的"),
@@ -218,7 +222,7 @@ public partial class SettingsWindow
             {
                 var patch = new JsonObject
                 {
-                    ["logs"] = new JsonObject { ["maxMB"] = Math.Clamp(IntOf(mb.Text, 4), 1, 64) },
+                    ["logs"] = new JsonObject { ["maxMB"] = Math.Clamp(IntOf(mb.Text, 2), 1, 64) },
                 };
                 if (await PatchConfigAsync(patch)) await BuildLogAsync();
             }, "primary"));
@@ -234,8 +238,8 @@ public partial class SettingsWindow
         var port = Input(L(w["port"], 1708).ToString(), 110);
 
         AddCard("网页入口",
-            Field("监听地址", host, "127.0.0.1 只有本机能打开；0.0.0.0 局域网也能连"),
             Field("监听端口", port),
+            Field("监听地址", host, "127.0.0.1 只有本机能打开；0.0.0.0 局域网也能连"),
             Btn("保存", async () =>
             {
                 var p = IntOf(port.Text, 1708);

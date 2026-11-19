@@ -46,7 +46,9 @@
                   Click="OnNavMemory" Margin="0,0,2,0" Visibility="Collapsed" />
           <Button Content="设置" Style="{StaticResource NavButton}" Click="OnNavSettings" Margin="0,0,2,0" />
           <Button x:Name="NavLogsBtn" Content="日志" Style="{StaticResource NavButton}"
-                  Click="OnNavLogs" Visibility="Collapsed" />
+                  Click="OnNavLogs" Visibility="Collapsed" Margin="0,0,2,0" />
+          <Button x:Name="NavDebugBtn" Content="调试" Style="{StaticResource NavButton}"
+                  Click="OnNavDebug" Visibility="Collapsed" />
         </StackPanel>
       </Border>
 
@@ -60,7 +62,7 @@
           </StackPanel>
           <Border x:Name="AvatarBox" Width="30" Height="30" CornerRadius="15" Margin="0,0,10,0"
                   Background="{DynamicResource TaBg}" ClipToBounds="True" Visibility="Collapsed"
-                  MouseLeftButtonDown="OnAvatarClick" Cursor="Hand" ToolTip="连点 6 下打开调试面板">
+                  MouseLeftButtonDown="OnAvatarClick" Cursor="Hand" ToolTip="连点 6 下开关调试台">
             <Image x:Name="AvatarImage" Stretch="UniformToFill" />
           </Border>
           <StackPanel VerticalAlignment="Center">
@@ -109,15 +111,27 @@
                     <StackPanel Visibility="{Binding ContentVisibility}" HorizontalAlignment="{Binding Align}"
                                 MaxWidth="420" Margin="0,3">
                       <Border Background="{Binding Bg}" CornerRadius="10" Padding="10,7"
+                              BorderBrush="{Binding FlashBrush}" BorderThickness="2"
                               MouseLeftButtonDown="OnBubbleClick" MouseRightButtonDown="OnBubbleRightDown">
                         <Border.ContextMenu>
                           <ContextMenu>
+                            <MenuItem Header="引用这条" Visibility="{Binding QuoteMenuVisibility}" Click="OnQuoteMessage" />
                             <MenuItem Header="复制文字" Visibility="{Binding CopyVisibility}" Click="OnCopyText" />
                             <MenuItem Header="保存图片…" Visibility="{Binding SaveImageVisibility}" Click="OnSaveImage" />
                             <MenuItem Header="保存语音…" Visibility="{Binding SaveVoiceVisibility}" Click="OnSaveVoice" />
                           </ContextMenu>
                         </Border.ContextMenu>
                         <StackPanel>
+                          <Border Visibility="{Binding QuoteVisibility}" Margin="0,0,0,4" Padding="6,3,8,4"
+                                  BorderBrush="{DynamicResource Accent}" BorderThickness="3,0,0,0" CornerRadius="0,6,6,0"
+                                  Background="{DynamicResource Line}" Cursor="Hand"
+                                  ToolTip="点一下跳到被引用的那条" MouseLeftButtonDown="OnQuoteBubbleClick">
+                            <StackPanel>
+                              <TextBlock Text="{Binding QuoteName}" FontSize="11" Foreground="{DynamicResource Dim}" />
+                              <TextBlock Text="{Binding QuoteText}" FontSize="12" TextWrapping="NoWrap"
+                                         TextTrimming="CharacterEllipsis" Opacity="0.9" />
+                            </StackPanel>
+                          </Border>
                           <Image Source="{Binding Pic}" Visibility="{Binding PicVisibility}"
                                  MaxWidth="300" MaxHeight="300" Stretch="Uniform"
                                  HorizontalAlignment="Left" Margin="0,0,0,2" />
@@ -151,6 +165,9 @@
                             </StackPanel>
                             <TextBlock Text="{Binding VoiceLen}" Foreground="{DynamicResource Dim}" FontSize="12" VerticalAlignment="Center" />
                           </StackPanel>
+                          <TextBlock Text="{Binding HeardText}" Visibility="{Binding HeardVisibility}"
+                                     TextWrapping="Wrap" Foreground="{DynamicResource Dim}" FontSize="11"
+                                     Margin="0,2,0,0" />
                           <TextBlock Text="{Binding Clock}" Foreground="{DynamicResource Dim}" FontSize="10"
                                      HorizontalAlignment="Right" Margin="0,4,0,0" />
                         </StackPanel>
@@ -198,7 +215,18 @@
       </Grid>
 
       <Border Grid.Row="4" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Padding="8">
-        <DockPanel>
+        <StackPanel>
+          <Border x:Name="QuoteBar" Visibility="Collapsed" Margin="0,0,0,6" Padding="6,4,8,4"
+                  BorderBrush="{DynamicResource Accent}" BorderThickness="3,0,0,0" CornerRadius="0,6,6,0"
+                  Background="{DynamicResource Line}">
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Content="×" Click="OnCancelQuote" Width="22" Height="22"
+                      Padding="0" FontSize="14" Style="{StaticResource GhostButton}" ToolTip="取消引用" />
+              <TextBlock x:Name="QuoteBarText" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12"
+                         TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+            </DockPanel>
+          </Border>
+          <DockPanel>
           <Button DockPanel.Dock="Right" x:Name="SendBtn" Style="{StaticResource IconButton}"
                   Background="{DynamicResource Accent}" Foreground="White" Margin="8,0,0,0" Click="OnSend"
                   ToolTip="发送">
@@ -226,7 +254,8 @@
           </Button>
           <TextBox x:Name="InputBox" AcceptsReturn="False" TextChanged="OnInputChanged" KeyDown="OnInputKey"
                    GotFocus="OnInputFocus" />
-        </DockPanel>
+          </DockPanel>
+        </StackPanel>
       </Border>
 
       <Border Grid.Row="5" x:Name="StickerBar" Visibility="Collapsed"

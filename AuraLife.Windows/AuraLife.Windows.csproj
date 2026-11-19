@@ -11,7 +11,13 @@
     <RootNamespace>AuraLife.Windows</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>1.0.0</Version>
+    <Version>1.91.91</Version>
+    <AssemblyVersion>1.91.91.0</AssemblyVersion>
+    <FileVersion>1.91.91.0</FileVersion>
+    <InformationalVersion>1.91.91</InformationalVersion>
+    <Product>AuraLife</Product>
+    <AssemblyTitle>AuraLife</AssemblyTitle>
+    <Description>AuraLife Windows 桌面客户端（WPF / .NET 9）</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!-- 只借 WinForms 的托盘图标；DPI 声明在 app.manifest，WFO0003 不适用 -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
