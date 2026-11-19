@@ -1,6 +1,13 @@
 # auralife-client-win
 
-DSH 插件 [dsh-auralife](https://github.com/hsushjk/dsh-auralife) 的 Windows 客户端：C# + WPF，`net9.0-windows`，单文件。协议与 [安卓端](https://github.com/hsushjk/auralife-client-android) 一致：HTTP + Bearer token + JSON，实时消息走 SSE。
+DSH 插件 [dsh-auralife](https://github.com/hsushjk/dsh-auralife) 的 Windows 客户端，协议与 [安卓端](https://github.com/hsushjk/auralife-client-android) 一致。
+
+**系统要求**
+
+- 本客户端使用 `C# + WPF，net9.0-windows`
+- 理论最低系统要求：Windows 10 1809 (x64)
+- 推荐系统：Windows 11
+- 兼容：Windows 11 (arm 64)
 
 **入口 / 连接**
 
