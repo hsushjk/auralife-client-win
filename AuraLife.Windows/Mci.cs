@@ -4,7 +4,7 @@ using System.Text;
 
 namespace AuraLife.Windows;
 
-// 声卡输出格式不定，服务端只吃 PCM16/单声道/16k，录完自采重样
+// 声卡输出格式不定，服务端只接受 PCM16/单声道/16k，录完后由客户端自行重采样
 public static class Mci
 {
     [DllImport("winmm.dll", CharSet = CharSet.Unicode)]

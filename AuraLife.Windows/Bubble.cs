@@ -5,7 +5,7 @@ using System.Windows.Threading;
 
 namespace AuraLife.Windows;
 
-// 乐观气泡：POST 只回 {ok}，真消息等 SSE；失败留着原样重试
+// 乐观气泡：POST 仅返回 {ok}，真消息等 SSE；失败保留原样供重试
 public sealed class Outbox
 {
     public string Kind { get; init; } = "text";
@@ -53,10 +53,10 @@ public sealed class Bubble : INotifyPropertyChanged
 
     public string MediaId { get; init; } = "";
 
-    // 1.91.78 起消息可带引用；旧服务端隐藏「引用这条」（发过去也会被忽略）
+    // 1.91.78 起消息可带引用；旧服务端隐藏「引用这条」（发送后也会被忽略）
     public static bool QuoteEnabled { get; set; } = true;
 
-    // 1.91.78 引用：正文上方的引用块（name/text 由 MainWindow 拼好）
+    // 1.91.78 引用：正文上方的引用块（name/text 由 MainWindow 组装）
     public string QuoteId { get; init; } = "";
     public string QuoteName { get; init; } = "";
     public string QuoteText { get; init; } = "";
@@ -224,7 +224,7 @@ public sealed class Bubble : INotifyPropertyChanged
     public Visibility StatusVisibility => _statusText.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     public Visibility RetryVisibility => _failed ? Visibility.Visible : Visibility.Collapsed;
 
-    // 失败会改 Bg，留一份常态底色还原
+    // 失败会改 Bg，保留一份常态底色用于还原
     public Brush NormalBg { get; init; } = Brushes.Transparent;
 
     // 失败态固定灰底红字，不随主题
@@ -255,7 +255,7 @@ public sealed class Bubble : INotifyPropertyChanged
         var r = string.IsNullOrWhiteSpace(reason) ? "" : reason!.Trim();
         if (r.Length > 60) r = r[..57] + "…";
         StatusText = r.Length > 0 ? "发送失败：" + r : "发送失败";
-        StatusTip = r.Length > 0 ? r : "没发出去，点「重试」再发一次";
+        StatusTip = r.Length > 0 ? r : "发送失败，点「重试」可再次发送";
     }
 
     public void MarkSent()

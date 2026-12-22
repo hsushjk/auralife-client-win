@@ -14,7 +14,7 @@ public enum AppTheme
     Frosted,
 }
 
-// 玻璃主题不动 WindowStyle/AllowsTransparency（重建 HWND 会弄坏托盘/通知），改垫背景图+半透明面板
+// 玻璃主题不动 WindowStyle/AllowsTransparency（重建 HWND 会破坏托盘/通知），改垫背景图+半透明面板
 public static class Theme
 {
     public static string UiPath => Path.Combine(
@@ -47,7 +47,7 @@ public static class Theme
         "Bg", "Panel", "PanelSolid", "Line", "Fg", "Dim", "Accent", "MineBg", "TaBg", "Hover", "Pressed", "GlassOverlay",
     };
 
-    // 深色配色沿用老版，别改老用户习惯
+    // 深色配色沿用老版，避免改动老用户习惯
     private static readonly Dictionary<string, Color> DarkPalette = new()
     {
         ["Bg"] = C("#101215"),
@@ -115,11 +115,11 @@ public static class Theme
     private static Color C(string hex) => (Color)ColorConverter.ConvertFromString(hex);
     private static Color A(string hex) => (Color)ColorConverter.ConvertFromString(hex);
 
-    // 可能早于 App 初始化被静态字段调用，别碰 Application.Current
+    // 可能早于 App 初始化被静态字段调用，不可访问 Application.Current
     public static Brush Brush(string key)
     {
         if (Cache.TryGetValue(key, out var hit)) return hit;
-        // PanelSolid = Panel 去 alpha，给下拉菜单等弹层盖底用
+        // PanelSolid = Panel 去 alpha，用作下拉菜单等弹层的底色
         System.Windows.Media.Color color;
         if (key == "PanelSolid")
         {
@@ -205,7 +205,7 @@ public static class Theme
         {
             AppTheme.Light => true,
             AppTheme.Dark => false,
-            // 玻璃固定深色底，跟系统浅色会糊白
+            // 玻璃固定深色底，随系统浅色会泛白
             AppTheme.Acrylic => false,
             AppTheme.Frosted => false,
             AppTheme.Follow => SystemPrefersLight(),

@@ -9,6 +9,45 @@ namespace AuraLife.Windows;
 
 public partial class SettingsWindow
 {
+    private async Task BuildDataAsync()
+    {
+        ResetBody();
+
+        AddCard("备份",
+            Wrap(Btn("备份全部数据", DoBackupAsync, "primary")),
+            Text("包含：数据目录里的所有文件：记忆（含冷箱）、聊天记录、媒体、设置、人格、用户，不筛减", dim: true, size: 11),
+            Text("恢复：停用插件（或退出 DSH），把压缩包里的 auralife-backup-…/ 覆盖到数据目录 auralife/，再启动", dim: true, size: 11));
+        await Task.CompletedTask;
+    }
+
+    private async Task DoBackupAsync()
+    {
+        Say("正在打包…");
+        var (bytes, name, reason) = await _api.BackupAsync();
+        if (bytes is null)
+        {
+            Bad(reason.Length > 0 ? reason : "备份失败");
+            return;
+        }
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "保存备份",
+            Filter = "备份（zip）|*.zip",
+            FileName = name.Length > 0 ? name : "auralife-backup.zip",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            await File.WriteAllBytesAsync(dlg.FileName, bytes);
+        }
+        catch (Exception ex)
+        {
+            Bad("备份文件写入失败：" + ex.Message);
+            return;
+        }
+        Say("备份已保存：" + dlg.FileName);
+    }
+
     private async Task BuildMasterAsync()
     {
         ResetBody();
@@ -40,12 +79,12 @@ public partial class SettingsWindow
         };
         var themeSel = Sel(labels, values, cur);
 
-        var pick = Btn("选张背景图", async () =>
+        var pick = Btn("选择背景图", async () =>
         {
             var dlg = new Microsoft.Win32.OpenFileDialog
             {
                 Filter = "图片|*.png;*.jpg;*.jpeg;*.webp;*.bmp",
-                Title = "选一张背景图",
+                Title = "选择背景图",
             };
             if (dlg.ShowDialog() != true) return;
             try
@@ -54,10 +93,10 @@ public partial class SettingsWindow
             }
             catch (Exception ex)
             {
-                Bad("背景图存不下来：" + ex.Message);
+                Bad("背景图保存失败：" + ex.Message);
                 return;
             }
-            Say("背景图换好了");
+            Say("已更换背景图");
             await LoadWallpaperAsync();
         });
         var clear = Btn("清除背景图", async () =>
@@ -79,14 +118,14 @@ public partial class SettingsWindow
             };
             if (want == Theme.Mode) return;
             Theme.Set(want);
-            Say("主题换好了");
+            Say("已切换主题");
         };
 
         AddCard("外观",
-            Field("主题", themeSel, "主题只存本机，不跟服务端同步，选了就生效"),
+            Field("主题", themeSel, "主题仅保存在本机，不与服务端同步，选择即生效"),
             Text("仅 亚克力 / 毛玻璃 支持背景图。", dim: true),
             Wrap(pick, clear),
-            Text("背景图尺寸大一点会见效慢一些；亚克力会做模糊，毛玻璃更淡。", dim: true, size: 11));
+            Text("背景图尺寸较大时切换会变慢；亚克力模糊程度更高，毛玻璃更淡。", dim: true, size: 11));
         await Task.CompletedTask;
     }
 
@@ -135,9 +174,9 @@ public partial class SettingsWindow
         var effortCustom = Input(S(m["reasoningEffortCustom"]), width: 520);
 
         AddCard("模型",
-            Field("模型", modelSel, "不指定就用 DSH 那边的默认模型"),
-            Field("思考强度", effortSel, "越高想得越久，也越费 token"),
-            Field("自定义强度（按平台文档填）", effortCustom),
+            Field("模型", modelSel, "不指定则使用 DSH 的默认模型"),
+            Field("思考强度", effortSel, "越高思考越久，消耗 token 也越多"),
+            Field("自定义强度（按平台文档填写）", effortCustom),
             Btn("保存", async () =>
             {
                 var sel = SelValue(modelSel);
@@ -162,7 +201,7 @@ public partial class SettingsWindow
         if (cfg is null) return;
         var m = Sub(cfg, "merge");
 
-        // 连发合并服务端恒开，这里只留两个等待时间
+        // 连发合并服务端恒开，此处仅保留两个等待时间
         var wait = Input(D(m["waitSec"], 2.5).ToString("0.#", CultureInfo.InvariantCulture), 120);
         var typing = Input(D(m["waitTypingSec"], 5).ToString("0.#", CultureInfo.InvariantCulture), 120);
 
@@ -194,9 +233,9 @@ public partial class SettingsWindow
         var win = Input(L(c["contextWindow"], 0).ToString(), 110);
 
         AddCard("聊天记录",
-            Field("聊天记录保留天数", keep, "只删聊天原文，不影响记忆（记忆事实永久保留）"),
-            Field("上下文窗口（tokens）", win, "0 = 自动读 DSH 平台的实际窗口。填 1000000 相当于 1M，按照 85% 预处理"),
-            Text("聊完（空闲 2 分钟）后按每 100 条自动切成一个文件，一个文件就是界面的一页；翻到顶可以点「查看更早的记录」取上一页。图片和语音单独存放，过期后服务器和浏览器缓存一起清。", dim: true, size: 11),
+            Field("聊天记录保留天数", keep, "只删除聊天原文，不影响记忆（记忆事实永久保留）"),
+            Field("上下文窗口（tokens）", win, "0 = 自动读取 DSH 平台的实际窗口。填 1000000 相当于 1M，按 85% 预处理"),
+            Text("聊完（空闲 2 分钟）后按每 100 条自动切分为一个文件，一个文件即界面的一页；翻到顶部可点「查看更早的记录」加载上一页。图片和语音单独存放，过期后服务器与本地缓存一起清理。", dim: true, size: 11),
             Btn("保存", async () =>
             {
                 var patch = new JsonObject
@@ -217,7 +256,7 @@ public partial class SettingsWindow
         var mb = Input(L(l["maxMB"], 2).ToString(), 110);
 
         AddCard("日志",
-            Field("占用空间（MB）", mb, "日志只放在内存里，不落盘；超过这个大小就丢掉最旧的"),
+            Field("占用空间（MB）", mb, "日志仅存于内存，不落盘；超过该大小后丢弃最旧的"),
             Btn("保存", async () =>
             {
                 var patch = new JsonObject
@@ -239,16 +278,16 @@ public partial class SettingsWindow
 
         AddCard("网页入口",
             Field("监听端口", port),
-            Field("监听地址", host, "127.0.0.1 只有本机能打开；0.0.0.0 局域网也能连"),
+            Field("监听地址", host, "127.0.0.1 仅本机可访问；0.0.0.0 局域网内可连接"),
             Btn("保存", async () =>
             {
                 var p = IntOf(port.Text, 1708);
-                if (p < 1 || p > 65535) { Bad("端口得在 1 到 65535 之间。"); return; }
+                if (p < 1 || p > 65535) { Bad("端口必须在 1 到 65535 之间。"); return; }
                 var patch = new JsonObject
                 {
                     ["web"] = new JsonObject { ["host"] = host.Text.Trim(), ["port"] = p },
                 };
-                if (await PatchConfigAsync(patch, "存好了（重启服务端才生效）")) await BuildWebAsync();
+                if (await PatchConfigAsync(patch, "已保存（重启服务端后生效）")) await BuildWebAsync();
             }, "primary"));
     }
 
@@ -274,12 +313,12 @@ public partial class SettingsWindow
             if (name is not null) body["name"] = name;
             var r = await _api.Post(api, body);
             if (Ok(r)) return true;
-            Bad(Reason(r, "没传上去"));
+            Bad(Reason(r, "上传失败"));
             return false;
         }
         catch (Exception ex)
         {
-            Bad("图片读不出来：" + ex.Message);
+            Bad("图片读取失败：" + ex.Message);
             return false;
         }
     }
@@ -291,12 +330,12 @@ public partial class SettingsWindow
         {
             var r = await _api.Post(api, new JsonObject { ["data"] = "", ["mime"] = "" });
             if (Ok(r)) { Say(okText); return true; }
-            Bad(Reason(r, "没清掉"));
+            Bad(Reason(r, "清除失败"));
             return false;
         }
         catch (Exception ex)
         {
-            Bad("出错了：" + ex.Message);
+            Bad("操作失败：" + ex.Message);
             return false;
         }
     }

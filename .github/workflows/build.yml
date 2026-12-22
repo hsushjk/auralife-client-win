@@ -1,0 +1,41 @@
+# 编译各架构的单文件 exe：win-x64 / win-arm64 / win-x86。
+# 发布参数与 build.cmd 完全一致，CI 产物与本地产物同配方。
+name: 编译客户端
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+
+jobs:
+  build:
+    name: ${{ matrix.rid }}
+    runs-on: windows-latest
+    strategy:
+      # 单个架构失败不影响其余架构出产物
+      fail-fast: false
+      matrix:
+        rid: [ win-x64, win-arm64, win-x86 ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: 发布单文件 exe（与 build.cmd 同参数）
+        run: >
+          dotnet publish AuraLife.Windows/AuraLife.Windows.csproj
+          -c Release -r ${{ matrix.rid }} --self-contained true
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -o "dist/${{ matrix.rid }}"
+
+      # 只收 AuraLife.exe：pdb 是调试符号，运行用不到
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuraLife-${{ matrix.rid }}
+          path: dist/${{ matrix.rid }}/AuraLife.exe

@@ -90,7 +90,7 @@ public sealed class Api : IDisposable
         catch { return null; }
     }
 
-    // 从校验回调拿证书再算指纹；失败返回 null。
+    // 从校验回调获取证书并计算指纹；失败返回 null。
     public static async Task<string?> CaptureFingerprintAsync(string url)
     {
         try
@@ -120,19 +120,19 @@ public sealed class Api : IDisposable
         {
             using var res = await client.SendAsync(Req(m, path, body), ct);
             var text = await res.Content.ReadAsStringAsync(ct);
-            // /api/stream、/api/media 之外，真正的 401 也代表会话没了
+            // /api/stream、/api/media 之外，真正的 401 也代表会话失效
             if ((int)res.StatusCode == 401) NoteSessionExpired();
             if (string.IsNullOrWhiteSpace(text)) return new JsonObject { ["ok"] = res.IsSuccessStatusCode };
             JsonObject parsed;
             try { parsed = JsonNode.Parse(text) as JsonObject ?? new JsonObject { ["ok"] = false }; }
-            catch { return new JsonObject { ["ok"] = false, ["reason"] = "服务端回的不是 JSON" }; }
-            // 新服务端未登录回 200 + {ok:false,reason:'没登录'}，同样按会话失效处理
+            catch { return new JsonObject { ["ok"] = false, ["reason"] = "服务端返回了非 JSON 内容" }; }
+            // 新服务端未登录时返回 200 + {ok:false,reason:'没登录'}，同样按会话失效处理
             if (!Ok(parsed) && ReasonOf(parsed).Contains("没登录")) NoteSessionExpired();
             return parsed;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return new JsonObject { ["ok"] = false, ["reason"] = "服务端太久了，没等到回应" };
+            return new JsonObject { ["ok"] = false, ["reason"] = "服务端响应超时" };
         }
         catch (Exception ex)
         {
@@ -162,7 +162,7 @@ public sealed class Api : IDisposable
 
     public Task<JsonObject> Logout(CancellationToken ct = default) => Call(HttpMethod.Post, "api/logout", null, ct);
 
-    // 本地优先退出：服务端注销只是 best-effort，断网时最多等几秒，不能挡住回登录页
+    // 本地优先退出：服务端注销只是 best-effort，断网时最多等几秒，不能阻塞返回登录页
     public async Task<JsonObject> Logout(TimeSpan timeout)
     {
         try
@@ -235,7 +235,7 @@ public sealed class Api : IDisposable
         if (o is null) return null;
         var id = S(o, "id").Trim();
         var text = S(o, "text").Trim();
-        if (id.Length == 0 || text.Length == 0) return null; // 服务端 cleanQuote 同规则：id/text 都要有
+        if (id.Length == 0 || text.Length == 0) return null; // 服务端 cleanQuote 同规则：id/text 均须非空
         return new QuoteRef(id, S(o, "who", "user") == "bot" ? "bot" : "user", text,
             o["at"]?.GetValue<long>() ?? 0, S(o, "kind", "text"));
     }
@@ -305,7 +305,7 @@ public sealed class Api : IDisposable
             LegacyStream = true;
             return null;
         }
-        throw new StreamTicketException(reason.Length > 0 ? reason : "拿不到票据");
+        throw new StreamTicketException(reason.Length > 0 ? reason : "无法获取实时连接票据");
     }
 
     public Task<JsonObject> SendText(string text, JsonNode? quote = null) =>
@@ -343,7 +343,7 @@ public sealed class Api : IDisposable
             {
                 ["data"] = f.Base64,
                 ["name"] = f.Name,
-                // 服务端读 files[].mediaType（写 mime 会落成 application/octet-stream，跨端预览坏）
+                // 服务端读 files[].mediaType（写成 mime 会变成 application/octet-stream，跨端预览异常）
                 ["mediaType"] = f.Mime,
             }).ToArray()),
         }, quote));
@@ -375,11 +375,47 @@ public sealed class Api : IDisposable
             if ((int)res.StatusCode == 401) NoteSessionExpired();
             if (!res.IsSuccessStatusCode) return null;
             var bytes = await res.Content.ReadAsByteArrayAsync(ct);
-            // 出错也回 200 + JSON，别当图片解
-            if (bytes.Length > 1 && bytes[0] == (byte)'{') return null;
+            // 出错也返回 200 + JSON，不能按图片解析；反代/网关的 HTML 错误落地页（502/404 页以 '<' 开头）同样不是媒体
+            if (bytes.Length > 1 && (bytes[0] == (byte)'{' || bytes[0] == (byte)'<')) return null;
             return bytes.Length > 0 ? bytes : null;
         }
         catch { return null; }
+    }
+
+    // 全量备份（2.0.0+）：POST /api/backup 收 zip 字节。
+    // 返回 (字节, 服务端文件名, 失败原因)；bytes 为 null 即失败。
+    public async Task<(byte[]? Bytes, string FileName, string Reason)> BackupAsync()
+    {
+        try
+        {
+            using var req = Req(HttpMethod.Post, "api/backup");
+            using var res = await _slow.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            if ((int)res.StatusCode == 401) NoteSessionExpired();
+            if (!res.IsSuccessStatusCode)
+            {
+                var text = await res.Content.ReadAsStringAsync();
+                var reason = "";
+                try
+                {
+                    if (JsonNode.Parse(text) is JsonObject o) reason = ReasonOf(o);
+                }
+                catch { }
+                return (null, "", reason.Length > 0 ? reason : "备份失败（HTTP " + (int)res.StatusCode + "）");
+            }
+            var name = "";
+            if (res.Content.Headers.TryGetValues("Content-Disposition", out var vals))
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(vals.FirstOrDefault() ?? "", "filename=\"([^\"]+)\"");
+                if (m.Success) name = m.Groups[1].Value;
+            }
+            var bytes = await res.Content.ReadAsByteArrayAsync();
+            if (bytes.Length == 0) return (null, "", "备份内容为空");
+            return (bytes, name, "");
+        }
+        catch (Exception ex)
+        {
+            return (null, "", "备份失败：" + ex.Message);
+        }
     }
 
     public Task Typing(bool on) =>
@@ -387,7 +423,7 @@ public sealed class Api : IDisposable
 
     public string StickerUrl(string md5) => $"{Base}/api/sticker/{md5}?token={Uri.EscapeDataString(Token)}";
 
-    // mediaId 自带扩展名；拉字节走 MediaBytes。
+    // mediaId 自带扩展名；字节内容经 MediaBytes 获取。
     public string MediaUrl(string mediaId) => $"{Base}/api/media/{mediaId}?token={Uri.EscapeDataString(Token)}";
 
     // /api/media 不可变强缓存；404 表示媒体已清理。
@@ -413,7 +449,7 @@ public sealed class Api : IDisposable
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw new TimeoutException("连不上服务器（15 秒没响应）");
+            throw new TimeoutException("连接服务器超时（15 秒无响应）");
         }
         using (res)
         {
@@ -436,7 +472,7 @@ public sealed class Api : IDisposable
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
                     // 心跳每 25s 一次，超时说明连接假死，交给上层重连
-                    throw new TimeoutException("连接假死了（" + (int)StreamIdleTimeout.TotalSeconds + " 秒没收到数据）");
+                    throw new TimeoutException("连接无响应（" + (int)StreamIdleTimeout.TotalSeconds + " 秒未收到数据）");
                 }
                 if (line is null) break;
                 if (line.Length == 0)
@@ -485,7 +521,7 @@ public sealed class Api : IDisposable
         }
         else if (type == "rotate" && onRotate is not null)
         {
-            // 上下文满，服务端换新会话继续（聊天记录都还在）
+            // 上下文满，服务端换新会话继续（聊天记录仍保留）
             onRotate();
         }
         else if (type == "nudge" && onNudge is not null)

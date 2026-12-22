@@ -43,7 +43,7 @@ public partial class DebugWindow : Window
         Dispatcher.BeginInvoke(() =>
         {
             if (_closed) return;
-            StatusText.Text = "登录状态失效了，请重新登录。";
+            StatusText.Text = "登录状态已失效，请重新登录。";
             Close();
         });
     }
@@ -327,7 +327,7 @@ public partial class DebugWindow : Window
         }
         catch (InvalidOperationException ex)
         {
-            Status("参数不对：" + ex.Message, success: false);
+            Status("参数错误：" + ex.Message, success: false);
             return;
         }
 
@@ -352,7 +352,7 @@ public partial class DebugWindow : Window
         }
         catch (Exception ex)
         {
-            Status("没执行成：" + ex.Message, success: false);
+            Status("执行失败：" + ex.Message, success: false);
         }
         finally
         {
@@ -370,16 +370,16 @@ public partial class DebugWindow : Window
     private async Task RunTestAsync(string what, Button btn)
     {
         btn.IsEnabled = false;
-        Status("跑着呢…", success: true);
+        Status("正在执行…", success: true);
         try
         {
             var resp = await _api.Post("api/test", new JsonObject { ["what"] = what });
             ShowResult("test:" + what, resp);
-            Status(Api.Ok(resp) ? "跑完了" : Api.ReasonOf(resp, "失败"), Api.Ok(resp));
+            Status(Api.Ok(resp) ? "执行完成" : Api.ReasonOf(resp, "失败"), Api.Ok(resp));
         }
         catch (Exception ex)
         {
-            Status("没跑成：" + ex.Message, success: false);
+            Status("执行失败：" + ex.Message, success: false);
         }
         finally
         {
@@ -411,13 +411,13 @@ public partial class DebugWindow : Window
     {
         if (_lastOut.Length == 0)
         {
-            Status("还没有结果可复制", success: false);
+            Status("暂无可复制的结果", success: false);
             return;
         }
         try
         {
             Clipboard.SetText(_lastOut);
-            Status("复制好了", success: true);
+            Status("已复制", success: true);
         }
         catch (Exception ex)
         {
@@ -452,14 +452,14 @@ public partial class DebugWindow : Window
         }
         catch
         {
-            SnapText.Text = "读不到 /api/life（未登录或接口挂了）";
+            SnapText.Text = "无法读取 /api/life（未登录或接口异常）";
             SnapAt.Text = "5 秒自动刷新 · " + DateTime.Now.ToString("HH:mm:ss");
             return;
         }
 
         if (!Api.Ok(life))
         {
-            SnapText.Text = "读不到 /api/life（未登录或接口挂了）";
+            SnapText.Text = "无法读取 /api/life（未登录或接口异常）";
             SnapAt.Text = "5 秒自动刷新 · " + DateTime.Now.ToString("HH:mm:ss");
             return;
         }

@@ -423,7 +423,7 @@
       </Setter>
     </Style>
 
-    <!-- 只换配色，自绘模板会弄坏拖拽/键盘 -->
+    <!-- 只换配色，自绘模板会破坏拖拽/键盘 -->
     <Style TargetType="Slider">
       <Setter Property="Foreground" Value="{DynamicResource Accent}" />
       <Setter Property="Background" Value="{DynamicResource Line}" />

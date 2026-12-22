@@ -192,7 +192,7 @@ public static class SelfTest
                 }
 
                 sw.Restart();
-                await api.Typing(true); // 也验证一下发送端接口不报错
+                await api.Typing(true); // 同时验证发送端接口不报错
                 if (ctl.Length > 0)
                 {
                     await PostJson(ctl + "/emit", new JsonObject
@@ -266,7 +266,7 @@ public static class SelfTest
                 "ok=" + Bool(badRes["ok"]) + " reason=" + Str(badRes["reason"] ?? badRes["message"]) + " fired=" + expiredFired);
             bad.Dispose();
 
-            // 离线退出登录：连不上时 Api.Logout(4s) 不能卡满超时；UI 侧 DoLogout 是本地优先、不 await
+            // 离线退出登录：连不上时 Api.Logout(4s) 不应耗满超时时长；UI 侧 DoLogout 是本地优先、不 await
             var off = new Api("http://127.0.0.1:9") { Token = token };
             sw2.Restart();
             var offRes = await off.Logout(TimeSpan.FromSeconds(4));

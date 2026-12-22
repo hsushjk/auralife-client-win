@@ -37,7 +37,7 @@ public partial class SettingsWindow : Window
     {
         "关于",
         "总开关", "外观", "模型", "回复节奏", "语音", "听语音",
-        "生图", "表情库", "聊天记录", "日志", "网页入口", "客人", "账号", "本地缓存",
+        "生图", "表情库", "聊天记录", "日志", "网页入口", "数据", "客人", "账号", "本地缓存",
     };
 
     // 访客可见项，其余仅主人
@@ -87,7 +87,7 @@ public partial class SettingsWindow : Window
             catch { }
         };
         Theme.Changed += OnThemeChanged;
-        // 会话失效（token 过期/被删）：这个窗口自己先关掉，主窗口会接着回登录页
+        // 会话失效（token 过期/被删）：本窗口先自行关闭，主窗口随后回登录页
         _api.SessionExpired += OnSessionExpired;
 
         _ = InitAsync(startSection);
@@ -124,14 +124,14 @@ public partial class SettingsWindow : Window
         }
         catch { }
 
-        // 独立页从主人导航进：状态读不到时不要冒充主人（客人能看到记忆/日志/调试是安全问题）
+        // 独立页由主人端导航进入：状态读取失败时不得冒充主人（客人可见记忆/日志/调试属安全问题）
         if (_standalone && !_owner && startSection is "记忆" or "日志" or "调试")
         {
             startSection = null;
             _denied = true;
         }
 
-        // 主窗「日志」是独立页，设置里「日志」是大小那组，别串
+        // 主窗「日志」是独立页，设置里的「日志」是占用大小设置，两者不可混淆
         if (_standalone && startSection == "日志") startSection = "日志页";
 
         BuildNav();
@@ -219,8 +219,9 @@ public partial class SettingsWindow : Window
         _sections["表情库"] = BuildStickerAsync;
         _sections["聊天记录"] = BuildHistoryAsync;
         _sections["日志"] = BuildLogAsync;
-        // 闲置搭话/自驱开关归 Ta 自己，客户端不再提供
+        // 闲置搭话/自驱开关由 Ta 自行控制，客户端不再提供
         _sections["网页入口"] = BuildWebAsync;
+        _sections["数据"] = BuildDataAsync;
         _sections["客人"] = BuildGuestAsync;
         _sections["账号"] = BuildAccountAsync;
         _sections["本地缓存"] = BuildCacheAsync;
@@ -278,7 +279,7 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            Bad("这一页没读出来：" + ex.Message);
+            Bad("页面加载失败：" + ex.Message);
         }
     }
 
@@ -486,7 +487,7 @@ public partial class SettingsWindow : Window
             }
             catch (Exception ex)
             {
-                Bad("出错了：" + ex.Message);
+                Bad("操作失败：" + ex.Message);
             }
             finally
             {
@@ -521,7 +522,7 @@ public partial class SettingsWindow : Window
             {
                 b.IsEnabled = false;
                 try { await action(); }
-                catch (Exception ex) { Bad("出错了：" + ex.Message); }
+                catch (Exception ex) { Bad("操作失败：" + ex.Message); }
                 finally { b.IsEnabled = true; }
             };
         return b;
@@ -617,13 +618,13 @@ public partial class SettingsWindow : Window
         var r = await _api.Get("api/config");
         if (!Ok(r))
         {
-            Bad(Reason(r, "读不到设置（要先以主人身份登录）"));
+            Bad(Reason(r, "无法读取设置（需以主人身份登录）"));
             return null;
         }
         return Obj(r["config"]) ?? new JsonObject();
     }
 
-    private async Task<bool> PatchConfigAsync(JsonObject patch, string okText = "存好了", string badText = "没存上")
+    private async Task<bool> PatchConfigAsync(JsonObject patch, string okText = "已保存", string badText = "保存失败")
     {
         var r = await _api.Patch("api/config", patch);
         if (Ok(r))
@@ -685,11 +686,11 @@ public partial class SettingsWindow : Window
         var oldPw = Pw("当前密码");
         var newPw = Pw("新密码（至少 6 位）");
         AddCard("修改密码",
-            Text("改完下次登录要用新密码。", dim: true),
+            Text("修改后下次登录使用新密码。", dim: true),
             Row(Cell("当前密码", oldPw), Cell("新密码", newPw)),
-            Btn("改密码", async () =>
+            Btn("修改密码", async () =>
             {
-                if (newPw.Password.Length < 6) { Bad("新密码至少 6 位。"); return; }
+                if (newPw.Password.Length < 6) { Bad("新密码至少需要 6 位。"); return; }
                 var r = await _api.Post("api/account/password", new JsonObject
                 {
                     ["oldPassword"] = oldPw.Password,
@@ -697,22 +698,22 @@ public partial class SettingsWindow : Window
                 });
                 if (Ok(r))
                 {
-                    Say("密码已经改好了");
+                    Say("密码已修改");
                     oldPw.Clear();
                     newPw.Clear();
                 }
-                else Bad(Reason(r, "密码没改成"));
+                else Bad(Reason(r, "密码修改失败"));
             }, "primary"));
 
         AddCard("退出登录",
-            Text("退出后回到登录页，本地 token 会被清掉。", dim: true),
+            Text("退出后回到登录页，本地登录信息会被清除。", dim: true),
             Btn("退出登录", DoLogout, "danger"));
     }
 
     private Task DoLogout()
     {
-        // 本地优先：先清态关窗回登录页，服务端注销丢后台短超时 best-effort。
-        // 断网时旧实现要等 20s 才退，用户会以为卡死。
+        // 本地优先：先清理状态并关闭窗口回登录页，服务端注销转入后台短超时 best-effort。
+        // 断网时旧实现需等待 20s 才退出，用户会误以为程序卡死。
         LoggedOut = true;
         var api = _api;
         Close();
@@ -739,7 +740,7 @@ public partial class SettingsWindow : Window
         });
 
         AddCard("本地缓存",
-            Text("聊天里的图片、语音取下来一次就存在 exe 同目录的 media 里；总共 300MB 封顶，太旧的会自动清。", dim: true),
+            Text("聊天中的图片、语音下载一次后存放在 exe 同目录的 media 文件夹；上限 300MB，超限时自动清理最旧的文件。", dim: true),
             KV("占用", $"{bytes / 1024.0 / 1024.0:0.0} MB · {count} 个文件"),
             KV("位置", MediaCache.Dir),
             Btn("清空缓存", async () =>
@@ -767,7 +768,7 @@ public partial class SettingsWindow : Window
                     catch { }
                     return (n, freed2);
                 });
-                Say($"清掉了 {okCount} 个文件，释放 {freed / 1024.0 / 1024.0:0.0} MB");
+                Say($"已清除 {okCount} 个文件，释放 {freed / 1024.0 / 1024.0:0.0} MB");
                 await BuildCacheAsync();
             }, "danger"));
     }

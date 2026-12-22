@@ -1,9 +1,9 @@
-﻿@echo off
+@echo off
 chcp 65001 >nul
 setlocal EnableExtensions
 set "ROOT=%~dp0"
 
-rem 编译要用带 SDK 的 .net
+rem 定位 dotnet：优先 %USERPROFILE%\tools\dotnet（_setup-toolchain.ps1 的安装位置），其次 PATH
 set "DOTNET=%USERPROFILE%\tools\dotnet\dotnet.exe"
 if not exist "%DOTNET%" for /f "delims=" %%i in ('where dotnet 2^>nul') do set "DOTNET=%%i"
 if not exist "%DOTNET%" (
@@ -17,7 +17,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-rem publish 时产物占用会报 MSB3027
+rem AuraLife.exe 在运行时发布会因产物文件占用而失败（MSB3027），先检查进程再继续
 tasklist /fi "imagename eq AuraLife.exe" 2>nul | findstr /i "AuraLife.exe" >nul
 if not errorlevel 1 (
     echo [build] AuraLife 正在运行，先从托盘退出再编译
@@ -32,5 +32,6 @@ if not "%RC%"=="0" (
     echo [build] 编译失败，退出码 %RC%
     exit /b %RC%
 )
+
 echo [build] 完成：dist\AuraLife.exe
 exit /b 0

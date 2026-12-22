@@ -36,7 +36,6 @@ public partial class SettingsWindow
         if (cfg is null) return;
         var v = Sub(cfg, "voice");
 
-        // 四档：关/edgetts/win 语音/自定义
         var mainVal = !B(v["enabled"], false) ? "off"
             : S(v["provider"], "edge") is "windows" ? "windows"
             : S(v["provider"], "edge") is "edge" ? "edge"
@@ -44,12 +43,12 @@ public partial class SettingsWindow
         var main = Sel(new[] { "关", "edgetts", "win 语音", "自定义接口" },
             new[] { "off", "edge", "windows", "custom" }, mainVal);
 
-        var edgeStatus = Text("正在看 edge-tts 装没装…", dim: true, size: 11);
-        var edgeInstall = Btn("装好 edge-tts", async () =>
+        var edgeStatus = Text("正在查询 edge-tts 安装状态…", dim: true, size: 11);
+        var edgeInstall = Btn("安装 edge-tts", async () =>
         {
             var r = await _api.PostSlow("api/voice/edge", new JsonObject());
-            if (Ok(r)) Say("装好了");
-            else Bad(Reason(r, "没装上"));
+            if (Ok(r)) Say("安装完成");
+            else Bad(Reason(r, "安装失败"));
             await BuildVoiceAsync();
         });
         var edgeVoiceLabels = EdgeVoices.Select(e => e.Label).ToList();
@@ -99,21 +98,21 @@ public partial class SettingsWindow
             var installed = B(er["installed"]);
             var dir = S(er["dir"]);
             edgeStatus.Text = installed
-                ? "已经装好了" + (dir.Length > 0 ? "（" + dir + "）" : "")
-                : "还没装；点了下面的按钮会自动下载，装一次就行";
+                ? "已安装" + (dir.Length > 0 ? "（" + dir + "）" : "")
+                : "未安装；点击下方按钮会自动下载并安装";
             edgeInstall.Visibility = installed ? Visibility.Collapsed : Visibility.Visible;
         }
         catch
         {
-            edgeStatus.Text = "查不到 edge-tts 的状态（要主人登录）";
+            edgeStatus.Text = "无法查询 edge-tts 状态（需要主人登录）";
         }
 
         AddCard("语音",
             Field("用哪个引擎", main, "关=不发语音条；自定义=local\\tts.mjs，按 Interface.md 配"),
             panelHost,
-            Text("先保存设置再试听；试听不影响真正发消息的开关。", dim: true, size: 11),
+            Text("请先保存设置再试听；试听不影响发送语音条的开关。", dim: true, size: 11),
             Field("试听内容", previewBox),
-            Wrap(Btn("生成", async () =>
+            Wrap(Btn("试听", async () =>
             {
                 await PreviewTtsAsync();
                 await Task.CompletedTask;
@@ -140,13 +139,13 @@ public partial class SettingsWindow
     private async Task PreviewTtsAsync()
     {
         var text = _ttsText?.Text.Trim() ?? "";
-        if (text.Length == 0) { Bad("先写一句要念的话。"); return; }
+        if (text.Length == 0) { Bad("请先输入试听内容。"); return; }
         try
         {
             var r = await _api.PostSlow("api/voice/test", new JsonObject { ["text"] = text });
-            if (!Ok(r)) { Bad(Reason(r, "没生成出来")); return; }
+            if (!Ok(r)) { Bad(Reason(r, "生成失败")); return; }
             var b64 = S(r["data"]);
-            if (b64.Length == 0) { Bad("没生成出来"); return; }
+            if (b64.Length == 0) { Bad("生成失败"); return; }
             var bytes = Convert.FromBase64String(b64);
             var mime = S(r["mime"], "audio/mpeg");
             _ttsMime = mime;
@@ -158,7 +157,7 @@ public partial class SettingsWindow
         }
         catch (Exception ex)
         {
-            Bad("试听失败了：" + ex.Message);
+            Bad("试听失败：" + ex.Message);
         }
     }
 
@@ -180,16 +179,16 @@ public partial class SettingsWindow
 
         var mainVal = S(v["asr"], "off") is "custom" ? "custom"
             : S(v["asr"], "off") is "dsh" ? "dsh" : "off";
-        var main = Sel(new[] { "关", "dsh 自带", "自定义接口" }, new[] { "off", "dsh", "custom" }, mainVal);
+        var main = Sel(new[] { "关", "DSH 内置语音识别", "自定义接口" }, new[] { "off", "dsh", "custom" }, mainVal);
 
         var lang = Input(S(v["asrLanguage"], "zh"), 140);
 
-        var status = Text("正在看识别服务…", dim: true, size: 11);
+        var status = Text("正在查询识别服务状态…", dim: true, size: 11);
         try
         {
             var st = await _api.State();
             var asr = Obj(st["asr"]);
-            if (asr is null) status.Text = "查不到识别服务的状态。";
+            if (asr is null) status.Text = "无法查询识别服务状态。";
             else
             {
                 var host = S(asr["host"]);
@@ -202,7 +201,7 @@ public partial class SettingsWindow
                     status.Text = "宿主有服务，但识别器还没注册（模型可能没下载完）。";
             }
         }
-        catch { status.Text = "查不到（要主人登录）。"; }
+        catch { status.Text = "无法查询（需要主人登录）。"; }
 
         var customHint = Text("识别走插件数据目录 local\\asr.mjs 自定义脚本，按 Interface.md 自己配——改完保存即生效。", dim: true, size: 11);
         var dshPanel = new StackPanel();
@@ -294,7 +293,7 @@ public partial class SettingsWindow
             {
                 Filter = "图片|*.png;*.jpg;*.jpeg;*.gif;*.webp",
                 Multiselect = true,
-                Title = "选几张表情",
+                Title = "选择表情",
             };
             if (dlg.ShowDialog() != true) return;
             var okCount = 0;
@@ -313,7 +312,7 @@ public partial class SettingsWindow
                 }
                 catch { }
             }
-            Say(okCount > 0 ? $"传上去 {okCount} 张" : "都没传上去");
+            Say(okCount > 0 ? $"已上传 {okCount} 张" : "上传失败");
             await BuildStickerAsync();
         }, "primary");
 
@@ -383,14 +382,14 @@ public partial class SettingsWindow
             var renameBtn = IconBtn("\uE70F", "改名", action: async () =>
             {
                 var r = await _api.Patch("api/stickers/" + md5, new JsonObject { ["name"] = name.Text.Trim() });
-                if (Ok(r)) saved.Text = "存了";
-                else saved.Text = Reason(r, "没存上");
+                if (Ok(r)) saved.Text = "已保存";
+                else saved.Text = Reason(r, "保存失败");
             });
             var delBtn = IconBtn("\uE74D", "删除", danger: true, action: async () =>
             {
                 var r = await _api.Delete("api/stickers/" + md5);
-                if (Ok(r)) { Say("删掉了"); await BuildStickerAsync(); }
-                else Bad(Reason(r, "没删掉"));
+                if (Ok(r)) { Say("已删除"); await BuildStickerAsync(); }
+                else Bad(Reason(r, "删除失败"));
             });
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             row.Children.Add(renameBtn);
@@ -412,21 +411,21 @@ public partial class SettingsWindow
         var nick = Input("", 220);
 
         AddCard("创建客人",
-            Text("给朋友开个号；密码只显示这一次。客人只能聊天和空间。", dim: true),
+            Text("给朋友开个号；密码只显示一次。客人只能聊天和空间。", dim: true),
             Row(Cell("用户名", user), Cell("昵称", nick)),
             Btn("创建", async () =>
             {
                 var u = user.Text.Trim();
-                if (u.Length == 0) { Bad("用户名不能空着。"); return; }
+                if (u.Length == 0) { Bad("用户名不能为空。"); return; }
                 var r = await _api.Post("api/guests", new JsonObject
                 {
                     ["username"] = u,
                     ["displayName"] = nick.Text.Trim().Length > 0 ? nick.Text.Trim() : u,
                 });
-                if (!Ok(r)) { Bad(Reason(r, "没建成")); return; }
+                if (!Ok(r)) { Bad(Reason(r, "创建失败")); return; }
                 var pw = S(r["password"]);
                 MessageBox.Show(this,
-                    $"账号建好了。\n\n用户名：{u}\n密码：{(pw.Length > 0 ? pw : "（服务端没返回）")}\n\n密码只显示这一次，请复制给朋友。",
+                    $"账号已创建。\n\n用户名：{u}\n密码：{(pw.Length > 0 ? pw : "（服务端未返回）")}\n\n密码只显示一次，请复制给朋友。",
                     "创建成功", MessageBoxButton.OK, MessageBoxImage.Information);
                 user.Clear();
                 nick.Clear();
@@ -460,11 +459,11 @@ public partial class SettingsWindow
             var del = IconBtn("\uE74D", "删除", danger: true, action: async () =>
             {
                 if (MessageBox.Show(this,
-                        $"删掉客人「{(g.Name.Length > 0 ? g.Name : g.Subject)}」？\n\n这个客人的聊天记录、记忆、日记会一起清掉，删了就找不回来。",
+                        $"删除客人「{(g.Name.Length > 0 ? g.Name : g.Subject)}」？\n\n该客人的聊天记录、记忆、日记将一并删除，且无法恢复。",
                         "删除客人", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
                 var r = await _api.Delete("api/guests/" + Uri.EscapeDataString(g.Subject));
-                if (Ok(r)) { Say("删掉了"); await BuildGuestAsync(); }
-                else Bad(Reason(r, "没删掉"));
+                if (Ok(r)) { Say("已删除"); await BuildGuestAsync(); }
+                else Bad(Reason(r, "删除失败"));
             });
 
             var rowKids = new List<UIElement>
@@ -484,18 +483,18 @@ public partial class SettingsWindow
             {
                 var pw = Pw("新密码（至少 6 位）");
                 pw.Width = 220;
-                kids.Add(Row(pw, Btn("确定改", async () =>
+                kids.Add(Row(pw, Btn("确定", async () =>
                 {
-                    if (pw.Password.Length < 6) { Bad("新密码至少 6 位。"); return; }
+                    if (pw.Password.Length < 6) { Bad("新密码至少需要 6 位。"); return; }
                     var r = await _api.Patch("api/guests/" + Uri.EscapeDataString(g.Subject),
                         new JsonObject { ["password"] = pw.Password });
                     if (Ok(r))
                     {
-                        Say("密码改好了");
+                        Say("密码已修改");
                         _guestPwSubject = "";
                         await BuildGuestAsync();
                     }
-                    else Bad(Reason(r, "密码没改成"));
+                    else Bad(Reason(r, "密码修改失败"));
                 }, "primary"), IconBtn("\uE711", "取消", action: () =>
                 {
                     _guestPwSubject = "";

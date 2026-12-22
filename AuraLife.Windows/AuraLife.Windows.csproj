@@ -11,21 +11,21 @@
     <RootNamespace>AuraLife.Windows</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>1.91.91</Version>
-    <AssemblyVersion>1.91.91.0</AssemblyVersion>
-    <FileVersion>1.91.91.0</FileVersion>
-    <InformationalVersion>1.91.91</InformationalVersion>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
+    <InformationalVersion>2.0.0</InformationalVersion>
     <Product>AuraLife</Product>
     <AssemblyTitle>AuraLife</AssemblyTitle>
     <Description>AuraLife Windows 桌面客户端（WPF / .NET 9）</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <!-- 只借 WinForms 的托盘图标；DPI 声明在 app.manifest，WFO0003 不适用 -->
+    <!-- 只借 WinForms 的 NotifyIcon 托盘图标；DPI 声明在 app.manifest（PerMonitorV2），WFO0003 的 DPI 告警不适用 -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <Resource Include="app.ico" />
-    <!-- WinForms 的全局 using 会和 WPF 的 Brush/KeyEventArgs 撞名 -->
+    <!-- WinForms 的隐式全局 using 会引入 System.Windows.Forms/System.Drawing，与 WPF 的 Brush/KeyEventArgs 等类型撞名，显式移除 -->
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
   </ItemGroup>
