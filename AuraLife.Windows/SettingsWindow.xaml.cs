@@ -37,13 +37,13 @@ public partial class SettingsWindow : Window
     {
         "关于",
         "总开关", "外观", "模型", "回复节奏", "语音", "听语音",
-        "生图", "表情库", "聊天记录", "日志", "网页入口", "数据", "客人", "账号", "本地缓存",
+        "生图", "表情库", "聊天记录", "日志", "网页入口", "云公告", "数据", "客人", "账号", "本地缓存",
     };
 
-    // 访客可见项，其余仅主人
+    // 访客可见项，其余仅主人。外观（主题/背景图）纯本地资产，访客也可改。
     private static readonly HashSet<string> GuestSections = new(StringComparer.Ordinal)
     {
-        "关于", "账号", "本地缓存",
+        "关于", "外观", "账号", "本地缓存",
     };
 
     public bool LoggedOut { get; private set; }
@@ -179,31 +179,7 @@ public partial class SettingsWindow : Window
     private void ApplyBackdrop()
     {
         ApplyTitleBar();
-        var glass = Theme.IsGlass;
-        BackdropLayer.Visibility = glass ? Visibility.Visible : Visibility.Collapsed;
-        BackdropImage.Source = _wallpaper;
-        var radius = Theme.Mode switch
-        {
-            AppTheme.Acrylic => 42d,
-            AppTheme.Frosted => 26d,
-            _ => 0d,
-        };
-        BackdropImage.Effect = radius > 0 ? new BlurEffect { Radius = radius } : null;
-        BackdropTint.Background = glass ? Theme.Brush("GlassOverlay") : Brushes.Transparent;
-        if (glass && _wallpaper is null)
-        {
-            BackdropLayer.Background = new LinearGradientBrush(
-                (Color)ColorConverter.ConvertFromString("#1B2436"),
-                (Color)ColorConverter.ConvertFromString("#101318"),
-                new Point(0, 0),
-                new Point(0.35, 1));
-            BackdropTint.Opacity = Theme.Mode == AppTheme.Frosted ? 0.34 : 0.48;
-        }
-        else
-        {
-            BackdropLayer.Background = Brushes.Transparent;
-            BackdropTint.Opacity = _wallpaper is null ? 0.96 : (Theme.Mode == AppTheme.Frosted ? 0.62 : 0.8);
-        }
+        Theme.PaintBackdrop(BackdropLayer, BackdropUnder, BackdropImage, BackdropTint, _wallpaper);
     }
 
     private void Register()
@@ -221,6 +197,7 @@ public partial class SettingsWindow : Window
         _sections["日志"] = BuildLogAsync;
         // 闲置搭话/自驱开关由 Ta 自行控制，客户端不再提供
         _sections["网页入口"] = BuildWebAsync;
+        _sections["云公告"] = BuildAnnouncementAsync;
         _sections["数据"] = BuildDataAsync;
         _sections["客人"] = BuildGuestAsync;
         _sections["账号"] = BuildAccountAsync;

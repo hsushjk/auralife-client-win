@@ -434,7 +434,7 @@ public sealed class Api : IDisposable
     // ticket 为 null 表示老服务端，退回 ?token=（新服务端校验 ticket，一次性）。
     public async Task StreamAsync(string? ticket, Action<Msg> onMessage, Action onOpen, CancellationToken ct,
         Action<bool>? onTyping = null, Action<long, bool>? onHistory = null, Action? onRotate = null,
-        Action<string>? onNudge = null, Action? onAzone = null, string chatId = "")
+        Action<string>? onNudge = null, Action? onAzone = null, Action<JsonObject>? onAnnouncement = null, string chatId = "")
     {
         var path = ticket is null
             ? "api/stream?token=" + Uri.EscapeDataString(Token)
@@ -477,7 +477,7 @@ public sealed class Api : IDisposable
                 if (line is null) break;
                 if (line.Length == 0)
                 {
-                    Dispatch(evt, data.ToString(), onMessage, onTyping, onHistory, onRotate, onNudge, onAzone, chatId);
+                    Dispatch(evt, data.ToString(), onMessage, onTyping, onHistory, onRotate, onNudge, onAzone, onAnnouncement, chatId);
                     evt = "";
                     data.Clear();
                 }
@@ -492,7 +492,8 @@ public sealed class Api : IDisposable
     }
 
     private static void Dispatch(string evt, string payload, Action<Msg> onMessage, Action<bool>? onTyping,
-        Action<long, bool>? onHistory, Action? onRotate, Action<string>? onNudge, Action? onAzone, string chatId)
+        Action<long, bool>? onHistory, Action? onRotate, Action<string>? onNudge, Action? onAzone,
+        Action<JsonObject>? onAnnouncement, string chatId)
     {
         if (payload.Length == 0) return;
         JsonObject? root;
@@ -531,6 +532,10 @@ public sealed class Api : IDisposable
         else if (type == "azone" && onAzone is not null)
         {
             onAzone();
+        }
+        else if (type == "announcement" && onAnnouncement is not null)
+        {
+            onAnnouncement(root);
         }
     }
 

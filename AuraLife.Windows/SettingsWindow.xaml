@@ -11,6 +11,7 @@
         </Grid.ColumnDefinitions>
 
         <Grid x:Name="BackdropLayer" Grid.ColumnSpan="2" Visibility="Collapsed" IsHitTestVisible="False">
+            <Image x:Name="BackdropUnder" Stretch="UniformToFill" />
             <Image x:Name="BackdropImage" Stretch="UniformToFill" />
             <Border x:Name="BackdropTint" Background="{DynamicResource GlassOverlay}" />
         </Grid>

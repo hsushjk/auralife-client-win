@@ -78,6 +78,10 @@ public partial class SettingsWindow
             _ => "follow",
         };
         var themeSel = Sel(labels, values, cur);
+        var fitSel = Sel(
+            new List<string> { "铺满裁切", "完整显示", "柔焦铺底" },
+            new List<string> { "crop", "fit", "soft" },
+            Theme.Fit switch { BackdropFit.Fit => "fit", BackdropFit.Soft => "soft", _ => "crop" });
 
         var pick = Btn("选择背景图", async () =>
         {
@@ -89,7 +93,10 @@ public partial class SettingsWindow
             if (dlg.ShowDialog() != true) return;
             try
             {
-                await Task.Run(() => File.Copy(dlg.FileName, WallpaperPath, overwrite: true));
+                // 大图先压到长边 1600 再落盘：原样 Copy 会让每次切主题/启动解码都变慢（对齐安卓 prepareImage）
+                var (b64, _) = await Task.Run(() => ImageUtil.Prepare(dlg.FileName));
+                if (b64.Length == 0) { Bad("背景图读取失败"); return; }
+                await File.WriteAllBytesAsync(WallpaperPath, Convert.FromBase64String(b64));
             }
             catch (Exception ex)
             {
@@ -121,11 +128,35 @@ public partial class SettingsWindow
             Say("已切换主题");
         };
 
+        var shade = SliderRow("遮罩深浅", 0, 100, 10, Theme.Shade, "%", out var shadeSlider, out _,
+            "越大越遮、正文越清晰；背景图太花时调高");
+        shadeSlider.ValueChanged += (_, _) =>
+        {
+            var v = (int)Math.Round(shadeSlider.Value);
+            if (v == Theme.Shade) return;
+            Theme.SetBackdrop(Theme.Fit, v);
+            Say("已调整遮罩");
+        };
+        fitSel.SelectionChanged += (_, _) =>
+        {
+            var want = SelValue(fitSel) switch
+            {
+                "fit" => BackdropFit.Fit,
+                "soft" => BackdropFit.Soft,
+                _ => BackdropFit.Crop,
+            };
+            if (want == Theme.Fit) return;
+            Theme.SetBackdrop(want, Theme.Shade);
+            Say("已切换背景填充");
+        };
+
         AddCard("外观",
             Field("主题", themeSel, "主题仅保存在本机，不与服务端同步，选择即生效"),
             Text("仅 亚克力 / 毛玻璃 支持背景图。", dim: true),
+            Field("背景填充", fitSel, "完整显示会保留整张图，柔焦铺底更糊、更像毛玻璃"),
+            shade,
             Wrap(pick, clear),
-            Text("背景图尺寸较大时切换会变慢；亚克力模糊程度更高，毛玻璃更淡。", dim: true, size: 11));
+            Text("背景图与填充/遮罩仅保存在本机，不上传服务端；尺寸较大时切换会变慢；亚克力模糊程度更高，毛玻璃更淡。", dim: true, size: 11));
         await Task.CompletedTask;
     }
 
@@ -288,6 +319,51 @@ public partial class SettingsWindow
                     ["web"] = new JsonObject { ["host"] = host.Text.Trim(), ["port"] = p },
                 };
                 if (await PatchConfigAsync(patch, "已保存（重启服务端后生效）")) await BuildWebAsync();
+            }, "primary"));
+    }
+
+    // 云公告：拉取与去重都在服务端，这里只改设置 + 手动触发一次检查。
+    private async Task BuildAnnouncementAsync()
+    {
+        ResetBody();
+        var cfg = await LoadConfigAsync();
+        if (cfg is null) return;
+        var a = Sub(cfg, "announcement");
+        var enabled = Chk("启用云公告", B(a["enabled"], true));
+        var mirror = Input(S(a["mirror"], "https://ghp.kokona.org"), 320);
+
+        AddCard("云公告",
+            Switched(enabled, "关闭后插件不再请求任何公告源，三端也不弹窗。"),
+            Field("镜像站", mirror, "GitHub 访问不便时的加速地址；留空 = 直连。保存后下一次拉取生效"),
+            Text("公告由服务端统一拉取并按版本号去重：任一端看过一次，其它端就不再弹。", dim: true, size: 11),
+            Btn("立即检查", async () =>
+            {
+                Say("正在检查…");
+                var r = await _api.Post("api/announcement/check");
+                if (!Ok(r)) { Bad(Reason(r, "检查失败")); return; }
+                if (r["current"] is not JsonObject cur) { Say("没有公告"); return; }
+                if (cur["announcement"] is not JsonObject ann)
+                {
+                    Say(cur["error"] is JsonValue ev && ev.TryGetValue<string>(out var err) && err.Length > 0
+                        ? "拉取失败：" + err
+                        : "没有公告");
+                    return;
+                }
+                var ver = ann["version"]?.GetValue<int>() ?? 0;
+                Say($"最新公告 v{ver}（{S(ann["date"], "")}）：{S(ann["title"], "公告")}" +
+                    (B(cur["fresh"]) ? "（还没看过）" : "（已看过）"));
+            }),
+            Btn("保存", async () =>
+            {
+                var patch = new JsonObject
+                {
+                    ["announcement"] = new JsonObject
+                    {
+                        ["enabled"] = enabled.IsChecked == true,
+                        ["mirror"] = mirror.Text.Trim(),
+                    },
+                };
+                if (await PatchConfigAsync(patch)) await BuildAnnouncementAsync();
             }, "primary"));
     }
 

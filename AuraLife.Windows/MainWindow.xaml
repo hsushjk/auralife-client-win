@@ -6,6 +6,7 @@
         Activated="OnActivated">
   <Grid x:Name="RootGrid">
     <Grid x:Name="BackdropLayer" Visibility="Collapsed" IsHitTestVisible="False">
+      <Image x:Name="BackdropUnder" Stretch="UniformToFill" />
       <Image x:Name="BackdropImage" Stretch="UniformToFill" />
       <Border x:Name="BackdropTint" Background="{DynamicResource GlassOverlay}" />
     </Grid>

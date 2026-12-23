@@ -1,7 +1,10 @@
+using System;
 using System.IO;
 using System.Text.Json.Nodes;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 
 namespace AuraLife.Windows;
 
@@ -14,6 +17,14 @@ public enum AppTheme
     Frosted,
 }
 
+// 背景图填充方式（客户端独立外观，横竖屏/窗口尺寸变化时按此适配）
+public enum BackdropFit
+{
+    Crop,   // 铺满裁切
+    Fit,    // 完整显示（模糊底 + 完整图）
+    Soft,   // 柔焦铺底
+}
+
 // 玻璃主题不动 WindowStyle/AllowsTransparency（重建 HWND 会破坏托盘/通知），改垫背景图+半透明面板
 public static class Theme
 {
@@ -21,6 +32,11 @@ public static class Theme
         Path.GetDirectoryName(Environment.ProcessPath)!, "ui.json");
 
     public static AppTheme Mode { get; private set; } = AppTheme.Dark;
+
+    public static BackdropFit Fit { get; private set; } = BackdropFit.Crop;
+
+    // 遮罩深浅 0~100：越大越遮、正文越清晰
+    public static int Shade { get; private set; } = 60;
 
     public static bool IsDark { get; private set; } = true;
 
@@ -155,6 +171,13 @@ public static class Theme
                     "frosted" => AppTheme.Frosted,
                     _ => AppTheme.Dark,
                 };
+                Fit = j?["fit"]?.GetValue<string>() switch
+                {
+                    "fit" => BackdropFit.Fit,
+                    "soft" => BackdropFit.Soft,
+                    _ => BackdropFit.Crop,
+                };
+                Shade = j?["shade"] is JsonValue sv && sv.TryGetValue<int>(out var sh) ? Math.Clamp(sh, 0, 100) : 60;
             }
         }
         catch { }
@@ -165,6 +188,53 @@ public static class Theme
     {
         Mode = mode;
         Apply(save: true);
+    }
+
+    public static void SetBackdrop(BackdropFit fit, int shade)
+    {
+        Fit = fit;
+        Shade = Math.Clamp(shade, 0, 100);
+        Apply(save: true);
+    }
+
+    // 把本地背景图与遮罩画到指定窗口的 BackdropLayer 上（主窗与设置窗共用）
+    public static void PaintBackdrop(Grid? layer, Image? under, Image? image, Border? tint, System.Windows.Media.ImageSource? wallpaper)
+    {
+        if (layer is null || under is null || image is null || tint is null) return;
+        layer.Visibility = IsGlass ? Visibility.Visible : Visibility.Collapsed;
+        var baseRadius = Mode switch
+        {
+            AppTheme.Frosted => 26d,
+            AppTheme.Acrylic => 42d,
+            _ => 0d,
+        };
+        var fit = wallpaper is null ? BackdropFit.Crop : Fit;
+        under.Source = fit == BackdropFit.Fit ? wallpaper : null;
+        under.Visibility = fit == BackdropFit.Fit ? Visibility.Visible : Visibility.Collapsed;
+        under.Stretch = Stretch.UniformToFill;
+        under.Effect = new BlurEffect { Radius = baseRadius + 12d };
+        image.Source = wallpaper;
+        image.Stretch = fit == BackdropFit.Fit ? Stretch.Uniform : Stretch.UniformToFill;
+        image.Effect = fit == BackdropFit.Fit
+            ? new BlurEffect { Radius = Mode == AppTheme.Frosted ? 12d : 4d }
+            : baseRadius > 0 || fit == BackdropFit.Soft
+                ? new BlurEffect { Radius = fit == BackdropFit.Soft ? baseRadius + 18d : baseRadius }
+                : null;
+        tint.Background = IsGlass ? Brush("GlassOverlay") : Brushes.Transparent;
+        if (IsGlass && wallpaper is null)
+        {
+            layer.Background = new LinearGradientBrush(
+                (Color)ColorConverter.ConvertFromString("#1B2436"),
+                (Color)ColorConverter.ConvertFromString("#101318"),
+                new Point(0, 0),
+                new Point(0.35, 1));
+            tint.Opacity = Mode == AppTheme.Frosted ? 0.34 : 0.48;
+        }
+        else
+        {
+            layer.Background = Brushes.Transparent;
+            tint.Opacity = wallpaper is null ? 0.96 : (Shade / 100d) * 0.85d;
+        }
     }
 
     private static void Save()
@@ -181,7 +251,18 @@ public static class Theme
                 AppTheme.Frosted => "frosted",
                 _ => "dark",
             };
-            File.WriteAllText(UiPath, new JsonObject { ["mode"] = s }.ToJsonString());
+            var f = Fit switch
+            {
+                BackdropFit.Fit => "fit",
+                BackdropFit.Soft => "soft",
+                _ => "crop",
+            };
+            File.WriteAllText(UiPath, new JsonObject
+            {
+                ["mode"] = s,
+                ["fit"] = f,
+                ["shade"] = Shade,
+            }.ToJsonString());
         }
         catch { }
     }

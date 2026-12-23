@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -69,6 +71,8 @@ public partial class MainWindow : Window
     private int _avatarTaps;
     private readonly DispatcherTimer _avatarTapTimer = new() { Interval = TimeSpan.FromMilliseconds(2500) };
     private ImageSource? _wallpaper;
+    // 云公告：本会话已弹过的最高版本（SSE 广播与启动 GET 可能先后到）
+    private int _announcementShown;
     // 当前独立分节窗口，azone 事件重载空间列表用
     private SettingsWindow? _sectionWindow;
     private bool _closed;
@@ -293,7 +297,42 @@ public partial class MainWindow : Window
         _ = LoadWallpaperAsync();
         RestoreDraft();
         ConnectStream();
+        _ = CheckAnnouncementAsync();
     }
+
+    // 云公告：服务端按版本号去重，任一端确认过其它端就不再弹。fresh=false 说明已经看过。
+    private async Task CheckAnnouncementAsync()
+    {
+        var api = _api;
+        if (api is null) return;
+        try
+        {
+            var r = await api.Get("api/announcement");
+            if (!OkOf(r)) return;
+            if (r["announcement"] is not JsonObject ann) return;
+            if (r["fresh"] is not JsonValue fv || !fv.TryGetValue<bool>(out var fresh) || !fresh) return;
+            ShowAnnouncement(ann);
+        }
+        catch { }
+    }
+
+    // 弹一次公告（同版本只弹一次）；点了「知道了」才回 ack。
+    private void ShowAnnouncement(JsonObject ann)
+    {
+        var ver = ann["version"] is JsonValue av && av.TryGetValue<int>(out var v) ? v : 0;
+        if (ver <= _announcementShown) return;
+        var body = Str(ann["body"], "") + (ann["date"] is JsonValue dv && dv.TryGetValue<string>(out var date) && date.Length > 0 ? "\n\n" + date : "");
+        if (string.IsNullOrWhiteSpace(body)) return;
+        _announcementShown = ver;
+        var title = ver > 0 ? $"公告 v{ver} · {Str(ann["title"], "公告")}" : "公告";
+        var api = _api;
+        if (MessageBox.Show(this, body, title, MessageBoxButton.OK, MessageBoxImage.Information) == MessageBoxResult.OK && api is not null)
+            _ = api.Post("api/announcement/ack");
+    }
+
+    // 云公告用：JsonNode 安全取字符串（本文件没有 SettingsWindow 的 S 重载，别在那边找）
+    private static string Str(JsonNode? n, string def) =>
+        n is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrEmpty(s) ? s : def;
 
     private async Task LoadStateAsync()
     {
@@ -446,6 +485,8 @@ public partial class MainWindow : Window
                             _ = LoadStateAsync();
                             // 断线期间漏掉的消息按 id 去重补拉
                             _ = ResyncAsync();
+                            // 断线期间服务端可能拉到公告，连上后兜底检查一次
+                            _ = CheckAnnouncementAsync();
                         }),
                         ct: ct,
                         onTyping: on => Dispatcher.Invoke(() => StateText.Text = on ? _botName + " 正在输入…" : "已连接"),
@@ -453,6 +494,12 @@ public partial class MainWindow : Window
                         onRotate: () => Dispatcher.Invoke(() => _ = ReloadAfterRotateAsync()),
                         onNudge: text => Dispatcher.Invoke(() => Toast("Ta 主动找你：" + (string.IsNullOrWhiteSpace(text) ? "想你了" : text))),
                         onAzone: () => Dispatcher.Invoke(() => _sectionWindow?.RefreshSpace()),
+                        onAnnouncement: root => Dispatcher.Invoke(() =>
+                        {
+                            // 服务端拉到新公告时广播；fresh 才弹（已确认过的其它端处理过）
+                            var fr = root["fresh"] is JsonValue fv && fv.TryGetValue<bool>(out var b) && b;
+                            if (fr && root["announcement"] is JsonObject ann) ShowAnnouncement(ann);
+                        }),
                         chatId: _chatId);
                 }
                 catch (OperationCanceledException)
@@ -1821,19 +1868,33 @@ public partial class MainWindow : Window
         if (b.VoiceLenIdle.Length > 0) b.VoiceLen = b.VoiceLenIdle;
     }
 
+    // 剪贴板写入：DWM/远程桌面/输入法等常会短暂持有剪贴板，WPF 的 Clipboard.SetText
+    // 立刻开剪贴板且只试一次，右键菜单失焦时极易误报「剪贴板被占用」。
+    // 退到 STA 线程 + 短重试（对齐 WinForms.Clipboard 的 STA 要求），仍失败才报「暂不可用」。
+    internal static bool TrySetClipboard(string text)
+    {
+        for (var i = 0; i < 5; i++)
+        {
+            try
+            {
+                var thread = new Thread(() => WinForms.Clipboard.SetText(text));
+                thread.SetApartmentState(ApartmentState.STA);
+                thread.Start();
+                thread.Join(2000);
+                if (!thread.IsAlive) return true;
+            }
+            catch { }
+            Thread.Sleep(60);
+        }
+        return false;
+    }
+
     private void OnCopyText(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not Bubble b) return;
         if (b.Text.Length == 0) return;
-        try
-        {
-            Clipboard.SetText(b.Text);
-            Toast("已复制");
-        }
-        catch
-        {
-            Toast("复制失败：剪贴板被占用");
-        }
+        var ok = TrySetClipboard(b.Text);
+        Toast(ok ? "已复制" : "复制失败：剪贴板暂不可用，请稍后再试");
     }
 
     private async void OnSaveImage(object sender, RoutedEventArgs e)
@@ -2020,35 +2081,8 @@ public partial class MainWindow : Window
     private void ApplyBackdrop()
     {
         ApplyTitleBar();
-        var glass = Theme.IsGlass;
-        BackdropLayer.Visibility = glass ? Visibility.Visible : Visibility.Collapsed;
-        BackdropImage.Source = _wallpaper;
-        // 亚克力更糊，毛玻璃留轮廓
-        var radius = Theme.Mode switch
-        {
-            AppTheme.Acrylic => 42d,
-            AppTheme.Frosted => 26d,
-            _ => 0d,
-        };
-        BackdropImage.Effect = radius > 0 ? new BlurEffect { Radius = radius } : null;
-        BackdropTint.Background = glass ? Theme.Brush("GlassOverlay") : Brushes.Transparent;
-        if (glass && _wallpaper is null)
-        {
-            // 无背景图时用渐变兜底，纯色会把亚克力糊白
-            BackdropLayer.Background = new LinearGradientBrush(
-                (Color)ColorConverter.ConvertFromString("#1B2436"),
-                (Color)ColorConverter.ConvertFromString("#101318"),
-                new Point(0, 0),
-                new Point(0.35, 1));
-            BackdropTint.Opacity = Theme.Mode == AppTheme.Frosted ? 0.34 : 0.48;
-        }
-        else
-        {
-            BackdropLayer.Background = Brushes.Transparent;
-            // 有壁纸的玻璃主题：用着色层压暗壁纸（毛玻璃 0.62 / 亚克力 0.8）；无壁纸落到这里的都是非玻璃，着色层透明、透明度无实际作用
-            BackdropTint.Opacity = _wallpaper is null ? 0.96 : (Theme.Mode == AppTheme.Frosted ? 0.62 : 0.8);
-        }
-        ChatPanel.Background = glass ? Brushes.Transparent : Theme.Brush("Bg");
+        Theme.PaintBackdrop(BackdropLayer, BackdropUnder, BackdropImage, BackdropTint, _wallpaper);
+        ChatPanel.Background = Theme.IsGlass ? Brushes.Transparent : Theme.Brush("Bg");
     }
 
     private void InitTray()

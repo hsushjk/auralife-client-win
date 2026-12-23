@@ -72,7 +72,7 @@ dotnet publish -c Release -r win-x64 --self-contained true `
 
 ## 数据
 
-数据文件在 `AuraLife.exe` 同目录：`client.json`（登录态）、`draft.txt`（草稿）、`ui.json`（主题）、`debug.flag`（调试台开关，存在即开启；目录只读时退到 `%LOCALAPPDATA%\AuraLife\debug.flag`）、`crash.log`（运行期未处理异常记录）、`media\`（媒体缓存，LRU 300 MB）。删目录即彻底清数据。聊天记录和媒体本身在**服务端**。
+数据文件在 `AuraLife.exe` 同目录：`client.json`（登录态）、`draft.txt`（草稿）、`ui.json`（主题）、`wallpaper.jpg`（背景图）、`debug.flag`（调试台开关，存在即开启；目录只读时退到 `%LOCALAPPDATA%\AuraLife\debug.flag`）、`crash.log`（运行期未处理异常记录）、`media\`（媒体缓存，LRU 300 MB）。删目录即彻底清数据。聊天记录和媒体本身在**服务端**。
 
 ## 使用的接口
 

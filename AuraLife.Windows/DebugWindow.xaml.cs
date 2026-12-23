@@ -419,9 +419,10 @@ public partial class DebugWindow : Window
             Clipboard.SetText(_lastOut);
             Status("已复制", success: true);
         }
-        catch (Exception ex)
+        catch
         {
-            Status("复制失败：" + ex.Message, success: false);
+            var ok = MainWindow.TrySetClipboard(_lastOut);
+            Status(ok ? "已复制" : "复制失败：剪贴板暂不可用，请稍后再试", success: ok);
         }
     }
 
