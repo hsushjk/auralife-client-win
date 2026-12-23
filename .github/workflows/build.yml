@@ -8,6 +8,10 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]
 
+# 推 tag 时需要写权限创建 Release（GITHUB_TOKEN 默认可能只读）
+permissions:
+  contents: write
+
 jobs:
   build:
     name: ${{ matrix.rid }}
@@ -39,3 +43,21 @@ jobs:
         with:
           name: AuraLife-${{ matrix.rid }}
           path: dist/${{ matrix.rid }}/AuraLife.exe
+
+      # 推 tag 时发布到 Releases：文件名带版本号与架构；三个 matrix job 并发，
+      # Release 可能已被先到的 job 创建，create 失败即改用 upload 追加
+      - name: 发布到 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RID: ${{ matrix.rid }}
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          Copy-Item "dist/$($env:RID)/AuraLife.exe" "AuraLife-$ver-$($env:RID).exe"
+          gh release create $env:GITHUB_REF_NAME "AuraLife-$ver-$($env:RID).exe" `
+            --title "AuraLife $env:GITHUB_REF_NAME" `
+            --notes "Windows 客户端 $env:GITHUB_REF_NAME：单文件免安装，按架构下载对应 exe。" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release upload $env:GITHUB_REF_NAME "AuraLife-$ver-$($env:RID).exe" --clobber
+          }
