@@ -353,6 +353,17 @@ public partial class SettingsWindow
                 Say($"最新公告 v{ver}（{S(ann["date"], "")}）：{S(ann["title"], "公告")}" +
                     (B(cur["fresh"]) ? "（还没看过）" : "（已看过）"));
             }),
+            Btn("再次查看当前公告", async () =>
+            {
+                var r = await _api.Get("api/announcement");
+                if (!Ok(r)) { Bad(Reason(r, "获取失败")); return; }
+                if (r["announcement"] is not JsonObject ann) { Say("现在没有公告"); return; }
+                var date = S(ann["date"], "");
+                var body = S(ann["body"], "") + (date.Length > 0 ? "\n\n" + date : "");
+                if (string.IsNullOrWhiteSpace(body)) { Say("现在没有公告"); return; }
+                var ver2 = ann["version"]?.GetValue<int>() ?? 0;
+                MessageBox.Show(this, body, $"公告 v{ver2} · {S(ann["title"], "公告")}", MessageBoxButton.OK, MessageBoxImage.Information);
+            }),
             Btn("保存", async () =>
             {
                 var patch = new JsonObject
